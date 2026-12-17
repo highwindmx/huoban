@@ -1,0 +1,20 @@
+# Rust
+src-tauri/target/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+sidecar/.venv/
+
+# 打包暂存资源与下载缓存（由 tools/prepare_bundle.py 生成，不进仓库）
+/src-tauri/resources/
+/.cache/
+
+# 本地工作数据与归档
+.workbuddy/
+archive/
+
+# 系统
+Thumbs.db
+.DS_Store

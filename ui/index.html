@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>活板 · P7</title>
+  <style>
+    :root {
+      font-family: system-ui, "Microsoft YaHei", sans-serif;
+      color: #24292F;
+      background: #F6F8FA;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+
+    /* 顶部工具栏 */
+    .toolbar {
+      display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+      padding: 7px 12px; background: #FFF; border-bottom: 1px solid #D0D7DE; flex-shrink: 0;
+    }
+    .toolbar h1 { font-size: 14px; margin: 0 8px 0 0; }
+    .toolbar .sep { width: 1px; height: 20px; background: #D0D7DE; margin: 0 3px; }
+    button {
+      font: inherit; font-size: 12px; padding: 5px 10px; cursor: pointer;
+      border: 1px solid #D0D7DE; border-radius: 6px; background: #F6F8FA;
+    }
+    button:hover { background: #EAEFF4; }
+    button.primary { background: #1F6FEB; color: #FFF; border-color: #1F6FEB; }
+    button.primary:hover { background: #1A5FD0; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .dirty { color: #9A6700; font-size: 12px; font-weight: 600; }
+    .clean { color: #1A7F37; font-size: 12px; }
+    .page-info { font-size: 12px; color: #57606A; min-width: 60px; text-align: center; }
+    input[type=text] {
+      font: inherit; font-size: 12px; padding: 5px 8px;
+      border: 1px solid #D0D7DE; border-radius: 6px;
+    }
+
+    /* 主区三栏 */
+    .main { flex: 1; display: flex; min-height: 0; }
+
+    /* 左侧：幻灯片 / 大纲 */
+    .left {
+      width: 196px; flex-shrink: 0; background: #FFF; border-right: 1px solid #D0D7DE;
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .left-head {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 8px 10px; border-bottom: 1px solid #EAEFF4;
+    }
+    .left-head h2 { font-size: 12px; margin: 0; color: #57606A; }
+    .left-head button { padding: 3px 8px; font-size: 11px; }
+    .slide-list { flex: 1; overflow-y: auto; padding: 8px; }
+    .slide-item {
+      display: flex; align-items: flex-start; gap: 7px; padding: 6px; margin-bottom: 6px;
+      border: 1px solid #D0D7DE; border-radius: 6px; cursor: pointer; background: #FFF;
+    }
+    .slide-item.active { border-color: #1F6FEB; background: #F0F6FF; }
+    .slide-no { font-size: 11px; font-weight: 600; color: #57606A; min-width: 14px; }
+    .slide-meta { font-size: 11px; line-height: 1.5; min-width: 0; flex: 1; }
+    .slide-meta .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .slide-meta .cnt { color: #8C959F; }
+    .slide-del { border: none; background: none; color: #8C959F; padding: 0 2px; font-size: 13px; }
+    .slide-del:hover { color: #CF222E; background: none; }
+    .outline { border-top: 1px solid #EAEFF4; padding: 8px 10px; max-height: 160px; overflow-y: auto; }
+    .outline h3 { font-size: 11px; margin: 0 0 5px; color: #57606A; }
+    .outline-item { font-size: 11px; padding: 2px 0; color: #57606A; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+    .outline-item:hover { color: #1F6FEB; }
+
+    /* 中间：画布 + 备注 */
+    .center { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .stage-wrap { flex: 1; min-height: 0; background: #EDEFF2; display: flex; }
+    .notes-bar {
+      flex-shrink: 0; height: 116px; background: #FFF; border-top: 1px solid #D0D7DE;
+      padding: 8px 12px; display: flex; flex-direction: column;
+    }
+    .notes-bar .nb-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
+    .notes-bar .nb-head-right { display: flex; align-items: center; gap: 8px; }
+    .notes-bar .nb-head-right button { padding: 2px 8px; font-size: 11px; }
+    .notes-bar h2 { font-size: 12px; margin: 0; color: #57606A; }
+    .notes-mark { font-size: 11px; color: #8C959F; }
+    .notes-bar textarea {
+      font: inherit; font-size: 12px; width: 100%; flex: 1;
+      border: 1px solid #D0D7DE; border-radius: 6px; padding: 6px; resize: none;
+    }
+    .notes-bar.collapsed { height: auto; padding-bottom: 9px; }
+    .notes-bar.collapsed textarea { display: none; }
+    .notes-bar.collapsed .nb-head { margin-bottom: 0; }
+
+    /* 右侧：文档 / 结构 / 探针 */
+    .side {
+      width: 270px; flex-shrink: 0; background: #FFF; border-left: 1px solid #D0D7DE;
+      overflow-y: auto; padding: 12px;
+    }
+    .side h2 { font-size: 12px; margin: 0 0 8px; }
+    .card { border: 1px solid #D0D7DE; border-radius: 6px; padding: 9px; margin-bottom: 10px; }
+    .row { display: flex; align-items: center; gap: 7px; margin: 6px 0; flex-wrap: wrap; }
+    label { color: #57606A; min-width: 48px; font-size: 12px; }
+    select { font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D0D7DE; border-radius: 6px; }
+    .tree { line-height: 1.7; font-size: 12px; }
+    .tree .item { padding-left: 12px; color: #57606A; }
+    .badge { padding: 2px 7px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+    .ok { background: #DAFBE4; color: #1A7F37; }
+    .fail { background: #FFDCE0; color: #CF222E; }
+    .wait { background: #FFF8C5; color: #9A6700; }
+    .muted { color: #8C959F; font-size: 12px; }
+    code { background: #F6F8FA; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+    pre { background: #F6F8FA; padding: 8px; border-radius: 6px; font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; }
+    .hint { color: #8C959F; font-size: 11px; line-height: 1.6; }
+
+    /* 画布（16:9 舞台）：viewport 可滚动，sizer 留出画布外围工作区，块可拖出画布边界 */
+    .hb-viewport { flex: 1; position: relative; overflow: auto; min-width: 0; display: flex; background: #EDEFF2; }
+    .hb-sizer { position: relative; margin: auto; flex-shrink: 0; }
+    .hb-stage {
+      position: absolute; top: 0; left: 0; width: 1920px; height: 1080px;
+      background: #FFF; box-shadow: 0 4px 24px rgba(0,0,0,.14); transform-origin: top left;
+    }
+    .hb-slide { position: relative; width: 100%; height: 100%; overflow: visible; }
+    .hb-block { position: absolute; cursor: grab; user-select: none; }
+    .hb-block:active { cursor: grabbing; }
+    .hb-block.selected { outline: 2px solid #1F6FEB; outline-offset: 2px; }
+    .hb-resize {
+      position: absolute; right: -9px; bottom: -9px; width: 16px; height: 16px;
+      background: #1F6FEB; border: 2px solid #FFF; border-radius: 3px;
+      cursor: nwse-resize; box-shadow: 0 1px 4px rgba(0,0,0,.3); z-index: 5;
+    }
+    .hb-block > .hb-resize { display: none; }
+    .hb-block.selected > .hb-resize { display: block; }
+    .hb-block-text { display: flex; color: #24292F; }
+    .hb-text-inner { width: 100%; align-self: center; user-select: text; outline: none; }
+    .style-h1 .hb-text-inner { font-size: 76px; font-weight: 700; }
+    .style-h2 .hb-text-inner { font-size: 56px; font-weight: 650; }
+    .style-body .hb-text-inner { font-size: 38px; line-height: 1.5; }
+    .hb-block-image, .hb-block-chart { display: flex; align-items: center; justify-content: center; }
+    .hb-img { width: 100%; height: 100%; object-fit: contain; display: block; }
+    .hb-img-missing { color: #CF222E; font-size: 26px; text-align: center; }
+    /* P5 标注层（叠加在块内，随块拖动/缩放；不拦截指针事件） */
+    .hb-annot-layer { position: absolute; inset: 0; pointer-events: none; z-index: 3; overflow: visible; }
+    .hb-annot { position: absolute; transform: translate(-50%, -50%); font-size: 20px; line-height: 1.2; }
+    .hb-annot-highlight { width: 64px; height: 64px; border-radius: 50%; opacity: .38; }
+    .hb-annot-marker { transform: translate(-50%, -100%); display: flex; flex-direction: column; align-items: center; }
+    .hb-annot-arrow { font-size: 30px; color: #CF222E; line-height: 1; filter: drop-shadow(0 1px 1px rgba(0,0,0,.35)); }
+    .hb-annot-label { margin-top: 2px; padding: 2px 10px; border-radius: 10px; background: #CF222E; color: #FFF; font-size: 20px; white-space: nowrap; }
+    .hb-annot-pill { padding: 2px 10px; border-radius: 10px; background: #FFF8C5; color: #9A6700; border: 1px solid #EAC54F; white-space: nowrap; }
+    .hb-annot-badge { right: 10px; left: auto; top: 10px; transform: none; padding: 4px 12px; border-radius: 12px; background: #1F6FEB; color: #FFF; }
+    .rule-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+    .rule-item { border: 1px solid #D0D7DE; border-radius: 6px; padding: 5px 8px; font-size: 11px; cursor: pointer; line-height: 1.5; }
+    .rule-item:hover { background: #F6F8FA; }
+    .rule-item.active { border-color: #1F6FEB; background: #F0F6FF; }
+    .rule-item.err { border-color: #CF222E; background: #FFEBE9; }
+    .rule-item .rule-del { float: right; border: none; background: none; color: #CF222E; cursor: pointer; font-size: 13px; padding: 0 2px; }
+    .rule-item code { background: transparent; padding: 0; }
+    .hb-block-fallback { color: #CF222E; font-size: 24px; background: #FFDCE0; padding: 8px; }
+    /* P6 版式件：页眉 / 页脚 / 图题 / 参考文献（DOM 文本，双击就地编辑，属 layout 层） */
+    .hb-text-inner:empty::before { content: attr(data-ph); color: #B0B8C1; font-style: italic; font-weight: 400; }
+    .hb-block-header {
+      display: flex; align-items: center; gap: 24px; color: #57606A; font-size: 24px;
+      border-bottom: 2px solid #D0D7DE; padding-bottom: 8px;
+    }
+    .hb-block-header .hb-text-inner { flex: 1; min-width: 0; width: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hb-header-page { flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .hb-block-footer {
+      display: flex; align-items: center; color: #57606A; font-size: 22px;
+      border-top: 2px solid #D0D7DE; padding-top: 8px;
+    }
+    .hb-block-footer .hb-text-inner { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+    .hb-block-caption {
+      display: flex; align-items: center; justify-content: center; gap: 12px;
+      color: #57606A; font-size: 26px; line-height: 1.35;
+    }
+    .hb-caption-prefix { font-weight: 700; color: #24292F; white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+    .hb-block-caption .hb-caption-text { width: auto; flex: 0 1 auto; min-width: 0; text-align: center; }
+    .hb-block-refs {
+      display: flex; flex-direction: column; gap: 4px; color: #24292F;
+      border-top: 2px solid #D0D7DE; padding-top: 8px;
+    }
+    .hb-refs-title { font-size: 26px; font-weight: 700; color: #57606A; line-height: 1.3; }
+    .hb-refs-inner { counter-reset: hbref; font-size: 21px; line-height: 1.5; text-align: left; width: 100%; }
+    .hb-refs-inner > div { counter-increment: hbref; padding-left: 2.2em; text-indent: -2.2em; }
+    .hb-refs-inner > div::before { content: "[" counter(hbref) "] "; color: #57606A; font-variant-numeric: tabular-nums; }
+    .hb-refs-inner:empty::before { text-indent: 0; padding-left: 0; }
+    .sep-line { border-top: 1px solid #EAEFF4; margin: 8px 0; }
+    .zoom-label { font-size: 12px; color: #57606A; min-width: 44px; text-align: center; }
+    .chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #57606A; }
+    .chk input { margin: 0; }
+    @keyframes hb-spin { to { transform: rotate(360deg); } }
+    .busy::before {
+      content: ''; display: inline-block; width: 10px; height: 10px; margin-right: 5px;
+      border: 2px solid #D0D7DE; border-top-color: #1F6FEB; border-radius: 50%;
+      animation: hb-spin .8s linear infinite; vertical-align: -1px;
+    }
+
+    /* P7 演示模式覆盖层：全屏黑底，16:9 舞台按窗口等比缩放，N 切换演讲者备注 */
+    body.presenting { overflow: hidden; }
+    #present-root {
+      display: none; position: fixed; inset: 0; z-index: 1000; background: #0B0E14; color: #E6EDF3;
+      flex-direction: column;
+    }
+    #present-root.open { display: flex; }
+    .present-view { flex: 1; position: relative; overflow: hidden; min-height: 0; }
+    .present-stage {
+      position: absolute; left: 50%; top: 50%; width: 1920px; height: 1080px;
+      transform: translate(-50%, -50%) scale(0.5); transform-origin: center center;
+      background: #FFF; box-shadow: 0 12px 60px rgba(0, 0, 0, .55);
+    }
+    .present-stage .hb-slide { position: relative; width: 100%; height: 100%; overflow: hidden; }
+    .present-notes {
+      display: none; flex-shrink: 0; height: 24vh; overflow-y: auto; padding: 12px 22px;
+      background: #161B22; border-top: 1px solid #30363D;
+    }
+    #present-root.show-notes .present-notes { display: block; }
+    .present-notes .pn-title { font-size: 12px; color: #8B949E; margin-bottom: 6px; letter-spacing: .04em; }
+    .present-notes .pn-body { font-size: 17px; line-height: 1.7; white-space: pre-wrap; color: #E6EDF3; }
+    .present-bar {
+      position: absolute; right: 18px; bottom: 10px; display: flex; gap: 14px; align-items: center;
+      font-size: 12px; color: #8B949E; background: rgba(13, 17, 23, .72); padding: 4px 10px;
+      border-radius: 12px; user-select: none;
+    }
+    #present-root.show-notes .present-bar { position: static; align-self: flex-end; margin: 4px 14px 8px 0; background: transparent; }
+
+    /* P7 打印视图（PDF）：仅 @media print 可见，每页 13.333in × 7.5in 横向，1920×1080 画布缩放 2/3 */
+    #print-root { display: none; }
+    @page { size: 13.333in 7.5in; margin: 0; }
+    @media print {
+      html, body { height: auto !important; overflow: visible !important; background: #FFF !important; display: block !important; }
+      body > *:not(#print-root) { display: none !important; }
+      #print-root { display: block !important; }
+      .print-page {
+        width: 13.333in; height: 7.5in; position: relative; overflow: hidden; background: #FFF;
+        page-break-after: always; break-after: page;
+      }
+      .print-page:last-child { page-break-after: auto; break-after: auto; }
+      .print-stage {
+        position: absolute; left: 0; top: 0; width: 1920px; height: 1080px;
+        transform: scale(0.6666667); transform-origin: top left;
+      }
+      .print-stage .hb-slide { position: relative; width: 1920px; height: 1080px; overflow: hidden; }
+    }
+
+    /* P7a 可折叠 Python 脚本编辑器（右侧抽屉；收起后只剩一条竖标签） */
+    .script-drawer {
+      position: fixed; top: 44px; right: 0; bottom: 0; width: 560px; max-width: 82vw;
+      display: flex; z-index: 60; background: #FFF; border-left: 1px solid #D0D7DE;
+      box-shadow: -8px 0 24px rgba(0, 0, 0, .12);
+      transform: translateX(0); transition: transform .18s ease;
+    }
+    .script-drawer.collapsed { transform: translateX(calc(100% - 34px)); box-shadow: -2px 0 8px rgba(0, 0, 0, .08); }
+    .script-drawer-handle {
+      width: 34px; flex-shrink: 0; border: none; border-radius: 0; border-right: 1px solid #D0D7DE;
+      background: #F6F8FA; color: #57606A; cursor: pointer; padding: 10px 0;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+      font-size: 11px; letter-spacing: .12em;
+    }
+    .script-drawer-handle:hover { background: #EAEFF4; }
+    .script-drawer-label { writing-mode: vertical-rl; }
+    #script-handle-icon { font-size: 14px; }
+    .script-drawer-body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .sd-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid #EAEFF4; }
+    .sd-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: #24292F; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sd-actions { display: flex; gap: 6px; flex-shrink: 0; }
+    .sd-actions button { padding: 4px 9px; font-size: 11px; }
+    .sd-editor { flex: 1; min-height: 0; display: flex; background: #0D1117; color: #E6EDF3; }
+    .sd-lines {
+      margin: 0; padding: 10px 8px 10px 10px; width: 46px; flex-shrink: 0; overflow: hidden;
+      text-align: right; color: #6E7681; user-select: none; background: #0D1117;
+      border-right: 1px solid #21262D;
+      font: 12px/1.6 Consolas, "Cascadia Code", "Courier New", monospace;
+    }
+    .sd-editor textarea {
+      flex: 1; min-width: 0; margin: 0; border: none; outline: none; resize: none;
+      background: #0D1117; color: #E6EDF3; padding: 10px 12px;
+      font: 12px/1.6 Consolas, "Cascadia Code", "Courier New", monospace;
+      tab-size: 4; white-space: pre; overflow: auto; caret-color: #58A6FF;
+    }
+    .sd-status {
+      flex-shrink: 0; margin: 0; padding: 7px 10px; font-size: 11px; line-height: 1.55;
+      white-space: pre-wrap; max-height: 168px; overflow-y: auto;
+      border-top: 1px solid #EAEFF4; background: #F6F8FA; color: #57606A;
+    }
+    .sd-status.ok { color: #1A7F37; background: #DAFBE4; }
+    .sd-status.fail { color: #CF222E; background: #FFEBE9; }
+    .sd-status.wait { color: #9A6700; background: #FFF8C5; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <h1>活板</h1>
+    <button id="btn-new">新建</button>
+    <button id="btn-open">打开</button>
+    <button id="btn-demo" title="打开内置示例文档（销售数据看板）">示例</button>
+    <button id="btn-save" class="primary">保存</button>
+    <div class="sep"></div>
+    <button id="btn-add-text">+ 文本块</button>
+    <button id="btn-add-image">+ 图片块</button>
+    <button id="btn-import-image">导入图片</button>
+    <button id="btn-refresh-data">刷新数据</button>
+    <button id="btn-delete">删除选中</button>
+    <div class="sep"></div>
+    <button id="btn-prev">◀</button>
+    <span class="page-info" id="page-info">— / —</span>
+    <button id="btn-next">▶</button>
+    <div class="sep"></div>
+    <button id="btn-zoom-out" title="缩小（Ctrl+滚轮）">−</button>
+    <span class="zoom-label" id="zoom-label">100%</span>
+    <button id="btn-zoom-in" title="放大（Ctrl+滚轮）">+</button>
+    <button id="btn-zoom-fit" title="恢复适配窗口">适配</button>
+    <div class="sep"></div>
+    <button id="btn-present" title="全屏演示（← → 翻页 · N 备注 · Esc 退出）">演示</button>
+    <button id="btn-export-pptx" title="导出可编辑 PowerPoint（文字可改、图表为图片、含演讲者备注）">导出 PPTX</button>
+    <button id="btn-export-pdf" title="打印视图，另存为矢量 PDF（不含备注）">导出 PDF</button>
+    <div class="sep"></div>
+    <span id="dirty-state" class="clean">已保存</span>
+  </div>
+
+  <div class="main">
+    <!-- 左侧：幻灯片 + 大纲 -->
+    <div class="left">
+      <div class="left-head">
+        <h2>幻灯片</h2>
+        <button id="btn-add-slide" title="新建幻灯片">+ 新页</button>
+      </div>
+      <div class="slide-list" id="slide-list">
+        <div class="hint">新建或打开文档后显示</div>
+      </div>
+      <div class="outline">
+        <h3>本页大纲</h3>
+        <div id="outline-list"><span class="muted">—</span></div>
+      </div>
+    </div>
+
+    <!-- 中间：画布 + 备注 -->
+    <div class="center">
+      <div class="stage-wrap" id="stage-wrap">
+        <div class="hint" style="margin:auto;text-align:center;padding:24px;">
+          新建或打开一个 <code>.hb</code> 文档开始编辑。<br />
+          拖动块改位置 · 双击文本块改文字 · 左侧「+ 新页」加幻灯片。
+        </div>
+      </div>
+      <div class="notes-bar">
+        <div class="nb-head">
+          <h2>演讲者备注</h2>
+          <span class="nb-head-right">
+            <span class="notes-mark" id="notes-mark">按页保存在 content.json</span>
+            <button id="btn-notes-toggle" title="折叠/展开备注栏">收起</button>
+          </span>
+        </div>
+        <textarea id="notes" placeholder="本页备注，不出现在画布与导出的 PDF / PPTX 中；演示模式按 N 可显示" disabled></textarea>
+      </div>
+    </div>
+
+    <!-- 右侧：文档 / 结构 / 探针 -->
+    <div class="side">
+      <div class="card">
+        <h2>文档</h2>
+        <div class="row"><input type="text" id="doc-path" style="width:100%" value="" placeholder=".hb 文档路径（或点「示例」打开内置演示）" /></div>
+        <div class="row"><label>标题</label><input type="text" id="doc-title" style="flex:1" /></div>
+        <div class="row"><label>画布</label>
+          <select id="doc-canvas"><option value="slide-16x9">16:9 幻灯片</option><option value="print-a4">A4 打印（暂不渲染）</option></select>
+        </div>
+        <div class="row"><label>导出</label><input type="text" id="export-path" style="flex:1;min-width:0" placeholder="默认同目录同名 .pptx" /></div>
+        <div class="row"><span id="doc-status" class="muted">—</span></div>
+      </div>
+
+      <div class="card">
+        <h2>版式件</h2>
+        <div class="hint" style="margin-bottom:6px">
+          页眉 / 页脚 / 图题 / 参考文献属 <code>layout</code> 层，数据刷新不影响；双击画布上的块就地编辑。
+          文字支持占位符 <code>{page}</code> <code>{total}</code> <code>{title}</code>，展示时自动替换、保存仍是原文。
+        </div>
+        <div class="row" style="gap:4px">
+          <button id="btn-add-header">+ 页眉</button>
+          <button id="btn-add-footer">+ 页脚</button>
+          <button id="btn-add-caption">+ 图题</button>
+          <button id="btn-add-refs">+ 参考文献</button>
+        </div>
+        <div class="row"><button id="btn-apply-chrome" style="width:100%">把本页页眉页脚应用到所有页</button></div>
+        <div class="row"><label>默认页眉</label><input type="text" id="layout-header-text" style="flex:1;min-width:0" placeholder="新增页眉时使用" /></div>
+        <div class="row"><label class="chk"><input type="checkbox" id="layout-header-page" /> 默认页眉右侧显示页码</label></div>
+        <div class="row"><label>默认页脚</label><input type="text" id="layout-footer-text" style="flex:1;min-width:0" placeholder="新增页脚时使用" /></div>
+        <div class="sep-line"></div>
+        <div id="block-opt-hint" class="hint">选中图题 / 页眉 / 参考文献块后可改编号、页码等选项</div>
+        <div id="opt-caption" style="display:none">
+          <div class="row"><label>前缀</label>
+            <select id="opt-cap-prefix" style="flex:1;min-width:0">
+              <option value="图">图</option><option value="表">表</option><option value="">无前缀（不编号）</option>
+            </select>
+          </div>
+          <div class="row"><label class="chk"><input type="checkbox" id="opt-cap-number" checked /> 页内自动编号（图 1 / 表 1 …）</label></div>
+        </div>
+        <div id="opt-header" style="display:none">
+          <div class="row"><label class="chk"><input type="checkbox" id="opt-header-page" /> 右侧显示页码</label></div>
+        </div>
+        <div id="opt-refs" style="display:none">
+          <div class="row"><label>标题</label><input type="text" id="opt-refs-title" style="flex:1;min-width:0" /></div>
+          <div class="hint">条目在画布上双击编辑：每行一条，Ctrl+Enter 或点击别处保存。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>数据管线</h2>
+        <div class="hint" style="margin-bottom:6px">填 CSV 与图表列，点工具栏「刷新数据」</div>
+        <div class="row"><label>CSV</label><input type="text" id="ds-csv" style="flex:1;min-width:0" value="" placeholder="打开文档后自动填入，或填 CSV 绝对路径" /></div>
+        <div class="row"><label>源ID</label><input type="text" id="ds-source" style="flex:1;min-width:0" value="src1" /></div>
+        <div class="row"><label>资产</label><input type="text" id="ds-asset" style="flex:1;min-width:0" value="assets/chart1.svg" /></div>
+        <div class="row"><label>类型</label>
+          <select id="ds-chart-type"><option value="bar">柱状</option><option value="line">折线</option></select>
+        </div>
+        <div class="row"><label>标签列</label><input type="text" id="ds-label" style="flex:1;min-width:0" value="region" /></div>
+        <div class="row"><label>数值列</label><input type="text" id="ds-value" style="flex:1;min-width:0" value="revenue" /></div>
+        <div class="row"><button id="btn-refresh-data-side" class="primary" style="width:100%">刷新数据并出图</button></div>
+        <div class="row"><label class="chk"><input type="checkbox" id="ds-watch" checked /> 监听 CSV 变化自动刷新</label></div>
+        <div class="row"><span id="watch-status" class="muted">未监听</span></div>
+        <div class="row"><span id="dv-status" class="muted">—</span></div>
+      </div>
+
+      <div class="card">
+        <h2>脚本与模板</h2>
+        <div class="hint" style="margin-bottom:6px">
+          脚本存包内 <code>scripts/*.py</code>，从环境变量读 <code>HUOBAN_INPUT</code>（数据缓存 JSON）与
+          <code>HUOBAN_OUTPUT</code>（输出 SVG 路径），另有 <code>HUOBAN_WIDTH/HEIGHT/TITLE/LABEL_COLUMN/VALUE_COLUMN</code>。
+          点右缘竖条或「编辑脚本」展开可折叠编辑器。
+        </div>
+        <div class="row"><label>模板</label><select id="tpl-select" style="flex:1;min-width:0"><option value="">加载中…</option></select></div>
+        <div class="row"><button id="btn-tpl-insert" class="primary" style="width:100%">插入模板为脚本</button></div>
+        <div class="row"><label>计算</label><select id="ds-script" style="flex:1;min-width:0"><option value="">（不使用脚本 · 内置图表）</option></select></div>
+        <div class="row" style="gap:4px">
+          <button id="btn-script-edit" style="flex:1">编辑脚本</button>
+          <button id="btn-script-new" style="flex:1">新建空白</button>
+        </div>
+        <div class="row"><span id="script-status" class="muted">—</span></div>
+      </div>
+
+      <div class="card">
+        <h2>标注规则</h2>
+        <div class="hint" style="margin-bottom:6px">
+          公式化标注：对数据视图求值后叠加到图表块（如 <code>y == max(y)</code>、<code>y &gt; 40</code>）。
+          可用：<code>abs/min/max/round/clamp/pct/len/coalesce</code> 与列聚合 <code>max(y)</code>。
+        </div>
+        <div class="row"><label>目标</label><select id="an-target" style="flex:1;min-width:0"></select></div>
+        <div class="row"><label>作用域</label>
+          <select id="an-scope" style="flex:1;min-width:0">
+            <option value="point">point（数据点）</option>
+            <option value="cell">cell（单元格/数据点）</option>
+            <option value="series">series（整条序列）</option>
+            <option value="whole">whole（整份数据）</option>
+          </select>
+        </div>
+        <div class="row"><label>when</label><input type="text" id="an-when" style="flex:1;min-width:0" placeholder="y == max(y)" /></div>
+        <div class="row"><label>do</label>
+          <select id="an-kind" style="flex:1;min-width:0">
+            <option value="marker">marker（箭头/点标记）</option>
+            <option value="highlight">highlight（高亮圈）</option>
+            <option value="label">label（文字标签）</option>
+          </select>
+        </div>
+        <div class="row"><label>标签</label><input type="text" id="an-label" style="flex:1;min-width:0" placeholder="峰值" /></div>
+        <div class="row"><label>颜色</label><input type="text" id="an-fill" style="flex:1;min-width:0" placeholder="#FFE5E5" /></div>
+        <div class="row"><button id="btn-add-rule" class="primary" style="width:100%">添加规则</button></div>
+        <div id="rule-list" class="rule-list"></div>
+        <div class="row"><span id="an-status" class="muted">—</span></div>
+      </div>
+
+      <div class="card">
+        <h2>本页结构</h2>
+        <div class="tree" id="tree"></div>
+      </div>
+
+      <div class="card">
+        <h2>回归探针</h2>
+        <div class="row">UI→Rust <span id="ping-status" class="badge wait">…</span></div>
+        <div class="row">Rust→Python <span id="sidecar-status" class="badge wait">…</span></div>
+        <div class="row"><button id="rerun">重新检测</button></div>
+        <pre id="probe-detail"></pre>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="file-image" accept="image/*" style="display:none" />
+
+  <!-- P7 打印视图（仅打印时显示）与演示模式覆盖层 -->
+  <div id="print-root" aria-hidden="true"></div>
+  <div id="present-root" aria-hidden="true"></div>
+
+  <!-- P7a 可折叠 Python 脚本编辑器 -->
+  <aside id="script-drawer" class="script-drawer collapsed">
+    <button id="btn-script-toggle" class="script-drawer-handle" title="展开脚本编辑器">
+      <span class="script-drawer-label">脚本编辑器</span>
+      <span id="script-handle-icon">‹</span>
+    </button>
+    <div class="script-drawer-body">
+      <div class="sd-head">
+        <span class="sd-title" id="sd-title">脚本编辑器（未打开脚本）</span>
+        <span class="sd-actions">
+          <button id="btn-script-save" title="写入包内 scripts/（再点工具栏「保存」写进 .hb）">保存脚本</button>
+          <button id="btn-script-run" class="primary" title="保存并运行脚本，刷新当前页图表">运行并出图</button>
+        </span>
+      </div>
+      <div class="sd-editor">
+        <pre id="sd-lines" class="sd-lines" aria-hidden="true">1</pre>
+        <textarea id="sd-code" spellcheck="false" wrap="off" placeholder="在「脚本与模板」插入模板或新建空白脚本后，在此编辑 Python…"></textarea>
+      </div>
+      <div id="sd-status" class="sd-status muted">未打开脚本</div>
+    </div>
+  </aside>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

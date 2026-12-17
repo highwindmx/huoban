@@ -1,0 +1,9 @@
+[project]
+name = "huoban-sidecar"
+version = "0.1.0"
+description = "活板 Python sidecar：数据 ingest / 图表渲染 / 数据视图"
+requires-python = ">=3.13"
+dependencies = []
+
+[tool.uv]
+package = false

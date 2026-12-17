@@ -1,0 +1,6 @@
+{
+  "name": "huoban-ui",
+  "private": true,
+  "type": "module",
+  "description": "活板零构建前端（仅用于 Node 侧运行前端 ESM 单测；浏览器零构建直接加载）"
+}
