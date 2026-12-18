@@ -3,134 +3,89 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>活板 · P7</title>
+  <title>活板</title>
+  <link rel="stylesheet" href="tokens.css" />
+  <link rel="stylesheet" href="shell.css" />
   <style>
-    :root {
-      font-family: system-ui, "Microsoft YaHei", sans-serif;
-      color: #24292F;
-      background: #F6F8FA;
-    }
+    /* ===== 画布与块渲染（沿用 P2–P7 样式，U1 外壳样式在 shell.css） ===== */
     * { box-sizing: border-box; }
-    body { margin: 0; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-
-    /* 顶部工具栏 */
-    .toolbar {
-      display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
-      padding: 7px 12px; background: #FFF; border-bottom: 1px solid #D0D7DE; flex-shrink: 0;
-    }
-    .toolbar h1 { font-size: 14px; margin: 0 8px 0 0; }
-    .toolbar .sep { width: 1px; height: 20px; background: #D0D7DE; margin: 0 3px; }
-    button {
-      font: inherit; font-size: 12px; padding: 5px 10px; cursor: pointer;
-      border: 1px solid #D0D7DE; border-radius: 6px; background: #F6F8FA;
-    }
-    button:hover { background: #EAEFF4; }
-    button.primary { background: #1F6FEB; color: #FFF; border-color: #1F6FEB; }
-    button.primary:hover { background: #1A5FD0; }
-    button:disabled { opacity: .5; cursor: not-allowed; }
-    .dirty { color: #9A6700; font-size: 12px; font-weight: 600; }
-    .clean { color: #1A7F37; font-size: 12px; }
-    .page-info { font-size: 12px; color: #57606A; min-width: 60px; text-align: center; }
-    input[type=text] {
-      font: inherit; font-size: 12px; padding: 5px 8px;
-      border: 1px solid #D0D7DE; border-radius: 6px;
-    }
-
-    /* 主区三栏 */
-    .main { flex: 1; display: flex; min-height: 0; }
-
-    /* 左侧：幻灯片 / 大纲 */
-    .left {
-      width: 196px; flex-shrink: 0; background: #FFF; border-right: 1px solid #D0D7DE;
-      display: flex; flex-direction: column; min-height: 0;
-    }
-    .left-head {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 8px 10px; border-bottom: 1px solid #EAEFF4;
-    }
-    .left-head h2 { font-size: 12px; margin: 0; color: #57606A; }
-    .left-head button { padding: 3px 8px; font-size: 11px; }
-    .slide-list { flex: 1; overflow-y: auto; padding: 8px; }
-    .slide-item {
-      display: flex; align-items: flex-start; gap: 7px; padding: 6px; margin-bottom: 6px;
-      border: 1px solid #D0D7DE; border-radius: 6px; cursor: pointer; background: #FFF;
-    }
-    .slide-item.active { border-color: #1F6FEB; background: #F0F6FF; }
-    .slide-no { font-size: 11px; font-weight: 600; color: #57606A; min-width: 14px; }
-    .slide-meta { font-size: 11px; line-height: 1.5; min-width: 0; flex: 1; }
-    .slide-meta .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .slide-meta .cnt { color: #8C959F; }
-    .slide-del { border: none; background: none; color: #8C959F; padding: 0 2px; font-size: 13px; }
-    .slide-del:hover { color: #CF222E; background: none; }
-    .outline { border-top: 1px solid #EAEFF4; padding: 8px 10px; max-height: 160px; overflow-y: auto; }
-    .outline h3 { font-size: 11px; margin: 0 0 5px; color: #57606A; }
-    .outline-item { font-size: 11px; padding: 2px 0; color: #57606A; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
-    .outline-item:hover { color: #1F6FEB; }
-
-    /* 中间：画布 + 备注 */
-    .center { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-    .stage-wrap { flex: 1; min-height: 0; background: #EDEFF2; display: flex; }
-    .notes-bar {
-      flex-shrink: 0; height: 116px; background: #FFF; border-top: 1px solid #D0D7DE;
-      padding: 8px 12px; display: flex; flex-direction: column;
-    }
-    .notes-bar .nb-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
-    .notes-bar .nb-head-right { display: flex; align-items: center; gap: 8px; }
-    .notes-bar .nb-head-right button { padding: 2px 8px; font-size: 11px; }
-    .notes-bar h2 { font-size: 12px; margin: 0; color: #57606A; }
-    .notes-mark { font-size: 11px; color: #8C959F; }
-    .notes-bar textarea {
-      font: inherit; font-size: 12px; width: 100%; flex: 1;
-      border: 1px solid #D0D7DE; border-radius: 6px; padding: 6px; resize: none;
-    }
-    .notes-bar.collapsed { height: auto; padding-bottom: 9px; }
-    .notes-bar.collapsed textarea { display: none; }
-    .notes-bar.collapsed .nb-head { margin-bottom: 0; }
-
-    /* 右侧：文档 / 结构 / 探针 */
-    .side {
-      width: 270px; flex-shrink: 0; background: #FFF; border-left: 1px solid #D0D7DE;
-      overflow-y: auto; padding: 12px;
-    }
-    .side h2 { font-size: 12px; margin: 0 0 8px; }
-    .card { border: 1px solid #D0D7DE; border-radius: 6px; padding: 9px; margin-bottom: 10px; }
-    .row { display: flex; align-items: center; gap: 7px; margin: 6px 0; flex-wrap: wrap; }
-    label { color: #57606A; min-width: 48px; font-size: 12px; }
-    select { font: inherit; font-size: 12px; padding: 5px 8px; border: 1px solid #D0D7DE; border-radius: 6px; }
-    .tree { line-height: 1.7; font-size: 12px; }
-    .tree .item { padding-left: 12px; color: #57606A; }
-    .badge { padding: 2px 7px; border-radius: 10px; font-size: 11px; font-weight: 600; }
-    .ok { background: #DAFBE4; color: #1A7F37; }
-    .fail { background: #FFDCE0; color: #CF222E; }
-    .wait { background: #FFF8C5; color: #9A6700; }
-    .muted { color: #8C959F; font-size: 12px; }
-    code { background: #F6F8FA; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
-    pre { background: #F6F8FA; padding: 8px; border-radius: 6px; font-size: 11px; white-space: pre-wrap; word-break: break-all; margin: 6px 0 0; }
-    .hint { color: #8C959F; font-size: 11px; line-height: 1.6; }
 
     /* 画布（16:9 舞台）：viewport 可滚动，sizer 留出画布外围工作区，块可拖出画布边界 */
-    .hb-viewport { flex: 1; position: relative; overflow: auto; min-width: 0; display: flex; background: #EDEFF2; }
+    .hb-viewport { flex: 1; position: relative; overflow: auto; min-width: 0; display: flex; background: var(--canvas-surround); }
     .hb-sizer { position: relative; margin: auto; flex-shrink: 0; }
     .hb-stage {
       position: absolute; top: 0; left: 0; width: 1920px; height: 1080px;
-      background: #FFF; box-shadow: 0 4px 24px rgba(0,0,0,.14); transform-origin: top left;
+      background: var(--doc-bg, #FFF); box-shadow: var(--shadow-stage); transform-origin: top left;
     }
     .hb-slide { position: relative; width: 100%; height: 100%; overflow: visible; }
+    /* U4 12 列浅色栅格：仅编辑态可见，不进入导出 */
+    html.doc-show-grid .hb-slide::before {
+      content: ''; position: absolute; inset: 0; pointer-events: none; z-index: 0;
+      background: repeating-linear-gradient(to right, transparent 0, transparent calc(100% / 12 - 1px), rgba(31, 95, 191, .08) calc(100% / 12 - 1px), rgba(31, 95, 191, .08) calc(100% / 12));
+    }
+    /* U4 空页占位（仅 0 块时由 app.js 插入，不导出） */
+    .hb-empty-page {
+      position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      width: 760px; padding: 44px 48px; border: 2px dashed var(--doc-rule, #D0D7DE);
+      border-radius: 16px; background: rgba(255, 255, 255, .72); text-align: center;
+      font-family: var(--font-ui); z-index: 2;
+    }
+    .hb-empty-page h3 { margin: 0 0 10px; font-size: 34px; font-weight: 650; color: var(--doc-text, #1F2328); }
+    .hb-empty-page p { margin: 0 0 24px; font-size: 22px; color: var(--doc-muted, #57606A); }
+    .hb-empty-page .ep-btns { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+    .hb-empty-page button {
+      padding: 10px 18px; border: 1px solid var(--doc-rule, #D0D7DE); border-radius: 8px;
+      background: var(--surface, #FFF); color: var(--doc-text, #1F2328);
+      font: 22px var(--font-ui); cursor: pointer;
+    }
+    .hb-empty-page button:hover { border-color: var(--doc-primary, #B4372A); color: var(--doc-primary, #B4372A); }
+    .hb-empty-page .ep-hint { margin-top: 18px; font-size: 18px; color: var(--doc-muted, #57606A); }
     .hb-block { position: absolute; cursor: grab; user-select: none; }
     .hb-block:active { cursor: grabbing; }
-    .hb-block.selected { outline: 2px solid #1F6FEB; outline-offset: 2px; }
+    .hb-block.selected { outline: 1.5px solid rgba(180, 55, 42, .55); outline-offset: 2px; }
+    .hb-block.primary { outline: 2px solid var(--brand); outline-offset: 2px; }
+    .hb-block.locked { cursor: default; }
+    .hb-block.locked.selected { outline-style: dashed; }
+    .hb-block.locked::after {
+      content: "锁"; position: absolute; top: -26px; right: -2px;
+      font-size: 20px; line-height: 20px; padding: 2px 7px; border-radius: 6px;
+      background: rgba(31, 35, 40, .72); color: #FFF; pointer-events: none; z-index: 6;
+    }
+    /* U2：8 向缩放手柄（只在主选中块上显示） */
     .hb-resize {
-      position: absolute; right: -9px; bottom: -9px; width: 16px; height: 16px;
-      background: #1F6FEB; border: 2px solid #FFF; border-radius: 3px;
-      cursor: nwse-resize; box-shadow: 0 1px 4px rgba(0,0,0,.3); z-index: 5;
+      position: absolute; width: 10px; height: 10px; padding: 0;
+      background: #FFF; border: 1.5px solid var(--brand); border-radius: 2px;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, .28); z-index: 6; display: none;
+      box-sizing: border-box;
     }
     .hb-block > .hb-resize { display: none; }
-    .hb-block.selected > .hb-resize { display: block; }
-    .hb-block-text { display: flex; color: #24292F; }
-    .hb-text-inner { width: 100%; align-self: center; user-select: text; outline: none; }
-    .style-h1 .hb-text-inner { font-size: 76px; font-weight: 700; }
-    .style-h2 .hb-text-inner { font-size: 56px; font-weight: 650; }
+    .hb-block.primary > .hb-resize { display: block; }
+    .hb-resize[data-dir="nw"] { left: -7px; top: -7px; cursor: nwse-resize; }
+    .hb-resize[data-dir="n"]  { left: 50%; top: -7px; margin-left: -5px; cursor: ns-resize; }
+    .hb-resize[data-dir="ne"] { right: -7px; top: -7px; cursor: nesw-resize; }
+    .hb-resize[data-dir="e"]  { right: -7px; top: 50%; margin-top: -5px; cursor: ew-resize; }
+    .hb-resize[data-dir="se"] { right: -7px; bottom: -7px; cursor: nwse-resize; }
+    .hb-resize[data-dir="s"]  { left: 50%; bottom: -7px; margin-left: -5px; cursor: ns-resize; }
+    .hb-resize[data-dir="sw"] { left: -7px; bottom: -7px; cursor: nesw-resize; }
+    .hb-resize[data-dir="w"]  { left: -7px; top: 50%; margin-top: -5px; cursor: ew-resize; }
+    .hb-selection-box {
+      position: absolute; border: 1.5px dashed var(--brand); pointer-events: none; z-index: 4;
+      background: rgba(180, 55, 42, .04);
+    }
+    .hb-guide { position: absolute; background: var(--brand); pointer-events: none; z-index: 8; opacity: .9; }
+    .hb-guide.v { top: 0; bottom: 0; width: 2px; transform: translateX(-1px); }
+    .hb-guide.h { left: 0; right: 0; height: 2px; transform: translateY(-1px); }
+    .hb-marquee {
+      position: absolute; border: 1.5px solid var(--brand); background: rgba(180, 55, 42, .08);
+      pointer-events: none; z-index: 8;
+    }
+    .hb-block-text { display: flex; color: var(--doc-text, #24292F); }
+    .hb-text-inner { width: 100%; align-self: center; user-select: text; outline: none; font-family: var(--doc-body-font, inherit); }
+    .style-h1 .hb-text-inner { font-size: 76px; font-weight: 700; color: var(--doc-primary, #B4372A); font-family: var(--doc-title-font, inherit); }
+    .style-h2 .hb-text-inner { font-size: 56px; font-weight: 650; font-family: var(--doc-title-font, inherit); }
     .style-body .hb-text-inner { font-size: 38px; line-height: 1.5; }
+    .style-note .hb-text-inner { font-size: 28px; line-height: 1.55; color: var(--doc-muted, #57606A); }
+    .hb-block-text.tb-bold .hb-text-inner { font-weight: 700; }
     .hb-block-image, .hb-block-chart { display: flex; align-items: center; justify-content: center; }
     .hb-img { width: 100%; height: 100%; object-fit: contain; display: block; }
     .hb-img-missing { color: #CF222E; font-size: 26px; text-align: center; }
@@ -142,33 +97,26 @@
     .hb-annot-arrow { font-size: 30px; color: #CF222E; line-height: 1; filter: drop-shadow(0 1px 1px rgba(0,0,0,.35)); }
     .hb-annot-label { margin-top: 2px; padding: 2px 10px; border-radius: 10px; background: #CF222E; color: #FFF; font-size: 20px; white-space: nowrap; }
     .hb-annot-pill { padding: 2px 10px; border-radius: 10px; background: #FFF8C5; color: #9A6700; border: 1px solid #EAC54F; white-space: nowrap; }
-    .hb-annot-badge { right: 10px; left: auto; top: 10px; transform: none; padding: 4px 12px; border-radius: 12px; background: #1F6FEB; color: #FFF; }
-    .rule-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
-    .rule-item { border: 1px solid #D0D7DE; border-radius: 6px; padding: 5px 8px; font-size: 11px; cursor: pointer; line-height: 1.5; }
-    .rule-item:hover { background: #F6F8FA; }
-    .rule-item.active { border-color: #1F6FEB; background: #F0F6FF; }
-    .rule-item.err { border-color: #CF222E; background: #FFEBE9; }
-    .rule-item .rule-del { float: right; border: none; background: none; color: #CF222E; cursor: pointer; font-size: 13px; padding: 0 2px; }
-    .rule-item code { background: transparent; padding: 0; }
+    .hb-annot-badge { right: 10px; left: auto; top: 10px; transform: none; padding: 4px 12px; border-radius: 12px; background: var(--accent-info); color: #FFF; }
     .hb-block-fallback { color: #CF222E; font-size: 24px; background: #FFDCE0; padding: 8px; }
     /* P6 版式件：页眉 / 页脚 / 图题 / 参考文献（DOM 文本，双击就地编辑，属 layout 层） */
     .hb-text-inner:empty::before { content: attr(data-ph); color: #B0B8C1; font-style: italic; font-weight: 400; }
     .hb-block-header {
-      display: flex; align-items: center; gap: 24px; color: #57606A; font-size: 24px;
-      border-bottom: 2px solid #D0D7DE; padding-bottom: 8px;
+      display: flex; align-items: center; gap: 24px; color: var(--doc-muted, #57606A); font-size: 24px;
+      border-bottom: 2px solid var(--doc-rule, #D0D7DE); padding-bottom: 8px;
     }
     .hb-block-header .hb-text-inner { flex: 1; min-width: 0; width: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hb-header-page { flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
     .hb-block-footer {
-      display: flex; align-items: center; color: #57606A; font-size: 22px;
-      border-top: 2px solid #D0D7DE; padding-top: 8px;
+      display: flex; align-items: center; color: var(--doc-muted, #57606A); font-size: 22px;
+      border-top: 2px solid var(--doc-rule, #D0D7DE); padding-top: 8px;
     }
     .hb-block-footer .hb-text-inner { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: center; }
     .hb-block-caption {
       display: flex; align-items: center; justify-content: center; gap: 12px;
-      color: #57606A; font-size: 26px; line-height: 1.35;
+      color: var(--doc-muted, #57606A); font-size: 26px; line-height: 1.35;
     }
-    .hb-caption-prefix { font-weight: 700; color: #24292F; white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+    .hb-caption-prefix { font-weight: 700; color: var(--doc-primary, #B4372A); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
     .hb-block-caption .hb-caption-text { width: auto; flex: 0 1 auto; min-width: 0; text-align: center; }
     .hb-block-refs {
       display: flex; flex-direction: column; gap: 4px; color: #24292F;
@@ -179,14 +127,29 @@
     .hb-refs-inner > div { counter-increment: hbref; padding-left: 2.2em; text-indent: -2.2em; }
     .hb-refs-inner > div::before { content: "[" counter(hbref) "] "; color: #57606A; font-variant-numeric: tabular-nums; }
     .hb-refs-inner:empty::before { text-indent: 0; padding-left: 0; }
-    .sep-line { border-top: 1px solid #EAEFF4; margin: 8px 0; }
-    .zoom-label { font-size: 12px; color: #57606A; min-width: 44px; text-align: center; }
-    .chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #57606A; }
-    .chk input { margin: 0; }
+
+    /* U3 表格块（统一消费 table JSON：内置/脚本/静态） */
+    .hb-block-table { display: flex; flex-direction: column; overflow: hidden; color: #24292F; }
+    .hb-table-title { font-size: 26px; font-weight: 700; color: #57606A; margin-bottom: 6px; flex-shrink: 0; }
+    .hb-table-wrap { flex: 1; min-height: 0; overflow: hidden; border: 1px solid #D0D7DE; border-radius: 6px; background: #FFF; }
+    .hb-table { width: 100%; border-collapse: collapse; table-layout: auto; font-size: 24px; line-height: 1.25; }
+    .hb-table th, .hb-table td { padding: 4px 12px; text-align: left; border-bottom: 1px solid #E1E4E8; vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+    .hb-table th { background: #F3F4F6; font-weight: 700; color: #24292F; position: sticky; top: 0; }
+    .hb-table td.num, .hb-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .hb-table.zebra tbody tr:nth-child(even) td { background: #FAFBFC; }
+    .hb-table.density-compact th, .hb-table.density-compact td { padding-top: 2px; padding-bottom: 2px; }
+    .hb-table.density-loose th, .hb-table.density-loose td { padding-top: 9px; padding-bottom: 9px; }
+    .hb-table td.hb-cell-hl { background-color: rgba(255, 209, 102, .38) !important; box-shadow: inset 0 0 0 2px rgba(183, 121, 31, .55); }
+    .hb-table td.hb-cell-label { position: relative; }
+    .hb-cell-tag { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 8px; background: #CF222E; color: #FFF; font-size: 16px; line-height: 1.4; vertical-align: middle; }
+    .hb-table-foot { flex-shrink: 0; margin-top: 4px; font-size: 18px; color: #57606A; text-align: right; }
+    .hb-table-empty { flex: 1; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 24px; color: #9A6700; background: #FFF8C5; border: 1px solid #EAC54F; border-radius: 6px; padding: 12px; white-space: pre-wrap; }
+    .hb-table-err-bar { flex-shrink: 0; font-size: 17px; line-height: 1.4; color: #CF222E; background: #FFEBE9; border: 1px solid #FFC1BC; border-radius: 4px; padding: 2px 8px; margin-bottom: 4px; }
+
     @keyframes hb-spin { to { transform: rotate(360deg); } }
     .busy::before {
       content: ''; display: inline-block; width: 10px; height: 10px; margin-right: 5px;
-      border: 2px solid #D0D7DE; border-top-color: #1F6FEB; border-radius: 50%;
+      border: 2px solid #D0D7DE; border-top-color: var(--brand); border-radius: 50%;
       animation: hb-spin .8s linear infinite; vertical-align: -1px;
     }
 
@@ -209,7 +172,9 @@
       background: #161B22; border-top: 1px solid #30363D;
     }
     #present-root.show-notes .present-notes { display: block; }
-    .present-notes .pn-title { font-size: 12px; color: #8B949E; margin-bottom: 6px; letter-spacing: .04em; }
+    .present-notes .pn-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+    .present-notes .pn-title { font-size: 12px; color: #8B949E; letter-spacing: .04em; }
+    .present-notes .pn-controls { display: flex; gap: 4px; }
     .present-notes .pn-body { font-size: 17px; line-height: 1.7; white-space: pre-wrap; color: #E6EDF3; }
     .present-bar {
       position: absolute; right: 18px; bottom: 10px; display: flex; gap: 14px; align-items: center;
@@ -226,7 +191,7 @@
       body > *:not(#print-root) { display: none !important; }
       #print-root { display: block !important; }
       .print-page {
-        width: 13.333in; height: 7.5in; position: relative; overflow: hidden; background: #FFF;
+        width: 13.333in; height: 7.5in; position: relative; overflow: hidden; background: var(--doc-bg, #FFF);
         page-break-after: always; break-after: page;
       }
       .print-page:last-child { page-break-after: auto; break-after: auto; }
@@ -237,28 +202,29 @@
       .print-stage .hb-slide { position: relative; width: 1920px; height: 1080px; overflow: hidden; }
     }
 
-    /* P7a 可折叠 Python 脚本编辑器（右侧抽屉；收起后只剩一条竖标签） */
+    /* P7a 可折叠 Python 脚本编辑器（右侧抽屉；U5 将并入脚本任务窗格） */
     .script-drawer {
-      position: fixed; top: 44px; right: 0; bottom: 0; width: 560px; max-width: 82vw;
-      display: flex; z-index: 60; background: #FFF; border-left: 1px solid #D0D7DE;
+      position: fixed; top: 136px; right: 0; bottom: 28px; width: 560px; max-width: 82vw;
+      display: flex; z-index: 60; background: var(--surface); border-left: 1px solid var(--border);
       box-shadow: -8px 0 24px rgba(0, 0, 0, .12);
       transform: translateX(0); transition: transform .18s ease;
     }
     .script-drawer.collapsed { transform: translateX(calc(100% - 34px)); box-shadow: -2px 0 8px rgba(0, 0, 0, .08); }
     .script-drawer-handle {
-      width: 34px; flex-shrink: 0; border: none; border-radius: 0; border-right: 1px solid #D0D7DE;
-      background: #F6F8FA; color: #57606A; cursor: pointer; padding: 10px 0;
+      width: 34px; flex-shrink: 0; border: none; border-radius: 0; border-right: 1px solid var(--border);
+      background: var(--surface-2); color: var(--text-secondary); cursor: pointer; padding: 10px 0;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
       font-size: 11px; letter-spacing: .12em;
     }
-    .script-drawer-handle:hover { background: #EAEFF4; }
+    .script-drawer-handle:hover { background: var(--surface-3); }
     .script-drawer-label { writing-mode: vertical-rl; }
     #script-handle-icon { font-size: 14px; }
     .script-drawer-body { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-    .sd-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid #EAEFF4; }
-    .sd-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: #24292F; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .sd-head { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); }
+    .sd-title { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .sd-actions { display: flex; gap: 6px; flex-shrink: 0; }
-    .sd-actions button { padding: 4px 9px; font-size: 11px; }
+    .sd-actions button { padding: 4px 9px; font-size: 11px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); cursor: pointer; }
+    .sd-actions button.primary { background: var(--brand); color: #FFF; border-color: var(--brand); }
     .sd-editor { flex: 1; min-height: 0; display: flex; background: #0D1117; color: #E6EDF3; }
     .sd-lines {
       margin: 0; padding: 10px 8px 10px 10px; width: 46px; flex-shrink: 0; overflow: hidden;
@@ -266,76 +232,403 @@
       border-right: 1px solid #21262D;
       font: 12px/1.6 Consolas, "Cascadia Code", "Courier New", monospace;
     }
-    .sd-editor textarea {
-      flex: 1; min-width: 0; margin: 0; border: none; outline: none; resize: none;
-      background: #0D1117; color: #E6EDF3; padding: 10px 12px;
+    .sd-code-wrap { position: relative; flex: 1; min-width: 0; overflow: hidden; }
+    .sd-hl, .sd-editor textarea {
+      position: absolute; inset: 0; margin: 0; padding: 10px 12px;
       font: 12px/1.6 Consolas, "Cascadia Code", "Courier New", monospace;
-      tab-size: 4; white-space: pre; overflow: auto; caret-color: #58A6FF;
+      tab-size: 4; white-space: pre; overflow: auto;
     }
+    .sd-hl { pointer-events: none; color: #E6EDF3; background: #0D1117; scrollbar-width: none; }
+    .sd-hl::-webkit-scrollbar { display: none; }
+    .sd-editor textarea {
+      border: none; outline: none; resize: none; background: transparent;
+      color: transparent; caret-color: #58A6FF; -webkit-text-fill-color: transparent;
+    }
+    .sd-editor textarea::placeholder { color: #6E7681; -webkit-text-fill-color: #6E7681; }
+    .sd-hl .tok-kw { color: #FF7B72; }
+    .sd-hl .tok-str { color: #A5D6FF; }
+    .sd-hl .tok-com { color: #8B949E; font-style: italic; }
+    .sd-hl .tok-num { color: #79C0FF; }
+    .sd-hl .tok-fn { color: #D2A8FF; }
+    .sd-hl .tok-dec { color: #E3B341; }
+    .sd-lines .err-line { color: #FF7B72; font-weight: 700; text-decoration: underline; }
     .sd-status {
       flex-shrink: 0; margin: 0; padding: 7px 10px; font-size: 11px; line-height: 1.55;
       white-space: pre-wrap; max-height: 168px; overflow-y: auto;
-      border-top: 1px solid #EAEFF4; background: #F6F8FA; color: #57606A;
+      border-top: 1px solid var(--border-subtle); background: var(--surface-2); color: var(--text-secondary);
     }
-    .sd-status.ok { color: #1A7F37; background: #DAFBE4; }
-    .sd-status.fail { color: #CF222E; background: #FFEBE9; }
-    .sd-status.wait { color: #9A6700; background: #FFF8C5; }
+    .sd-status.ok { color: var(--success); background: rgba(26, 127, 55, .12); }
+    .sd-status.fail { color: var(--danger); background: rgba(207, 34, 46, .12); }
+    .sd-status.wait { color: var(--warning); background: rgba(154, 103, 0, .12); }
   </style>
 </head>
 <body>
-  <div class="toolbar">
-    <h1>活板</h1>
-    <button id="btn-new">新建</button>
-    <button id="btn-open">打开</button>
-    <button id="btn-demo" title="打开内置示例文档（销售数据看板）">示例</button>
-    <button id="btn-save" class="primary">保存</button>
-    <div class="sep"></div>
-    <button id="btn-add-text">+ 文本块</button>
-    <button id="btn-add-image">+ 图片块</button>
-    <button id="btn-import-image">导入图片</button>
-    <button id="btn-refresh-data">刷新数据</button>
-    <button id="btn-delete">删除选中</button>
-    <div class="sep"></div>
-    <button id="btn-prev">◀</button>
-    <span class="page-info" id="page-info">— / —</span>
-    <button id="btn-next">▶</button>
-    <div class="sep"></div>
-    <button id="btn-zoom-out" title="缩小（Ctrl+滚轮）">−</button>
-    <span class="zoom-label" id="zoom-label">100%</span>
-    <button id="btn-zoom-in" title="放大（Ctrl+滚轮）">+</button>
-    <button id="btn-zoom-fit" title="恢复适配窗口">适配</button>
-    <div class="sep"></div>
-    <button id="btn-present" title="全屏演示（← → 翻页 · N 备注 · Esc 退出）">演示</button>
-    <button id="btn-export-pptx" title="导出可编辑 PowerPoint（文字可改、图表为图片、含演讲者备注）">导出 PPTX</button>
-    <button id="btn-export-pdf" title="打印视图，另存为矢量 PDF（不含备注）">导出 PDF</button>
-    <div class="sep"></div>
-    <span id="dirty-state" class="clean">已保存</span>
-  </div>
+<div id="app-shell">
+  <div class="shell-top" id="shell-top">
+    <!-- 顶栏：WPS 风格 · 文档标签行（多文件标签；系统标题栏保留） -->
+    <header class="titlebar doc-tabbar">
+      <button class="brand" data-cmd="settings" title="关于活板">活</button>
+      <div class="doc-tabs" id="doc-tabs" role="tablist" aria-label="文档标签">
+        <span class="doc-tabs-empty">还没有打开的文档</span>
+      </div>
+      <button class="doc-tab-add" id="btn-new-tab" title="新建标签页（Ctrl+N）" aria-label="新建标签页">＋</button>
+      <span class="tb-spacer"></span>
+      <button class="tb-icon" id="btn-theme-toggle" title="切换亮/暗外观">☾</button>
+      <button class="tb-icon" data-cmd="settings" title="设置">⚙</button>
+    </header>
 
-  <div class="main">
-    <!-- 左侧：幻灯片 + 大纲 -->
-    <div class="left">
-      <div class="left-head">
-        <h2>幻灯片</h2>
-        <button id="btn-add-slide" title="新建幻灯片">+ 新页</button>
+    <!-- 快速访问 + 功能区选项卡（同一行，WPS 风格精简顶栏） -->
+    <div class="quick-row" id="quick-row">
+      <div class="quick-access" role="toolbar" aria-label="快速访问">
+        <div class="menu-anchor">
+          <button class="qa-btn qa-file" id="btn-file-menu" aria-haspopup="menu" aria-expanded="false" title="文件菜单（Alt+F）"><span class="qa-ico">▤</span>文件</button>
+          <div class="menu" id="file-menu" role="menu" hidden>
+            <button class="menu-item" id="btn-new" role="menuitem" data-cmd="new">新建空白 <kbd>Ctrl+N</kbd></button>
+            <button class="menu-item" id="btn-open" role="menuitem" data-cmd="open">打开… <kbd>Ctrl+O</kbd></button>
+            <button class="menu-item" id="btn-demo" role="menuitem" data-cmd="demo">打开示例</button>
+            <div class="menu-sep" id="file-menu-recent-sep" hidden></div>
+            <div class="menu-recent" id="file-menu-recent" hidden></div>
+            <div class="menu-sep"></div>
+            <button class="menu-item" data-cmd="save" role="menuitem">保存 <kbd>Ctrl+S</kbd></button>
+            <button class="menu-item" data-cmd="save-as" role="menuitem">另存为… <kbd>Ctrl+Shift+S</kbd></button>
+            <div class="menu-sep"></div>
+            <button class="menu-item" data-cmd="export-center" role="menuitem">导出中心… <kbd>Ctrl+Shift+E</kbd></button>
+            <button class="menu-item" data-cmd="export-pptx" role="menuitem">导出 PPTX…</button>
+            <button class="menu-item" data-cmd="export-pdf" role="menuitem">导出 PDF…</button>
+            <div class="menu-sep"></div>
+            <button class="menu-item" data-cmd="present" role="menuitem">开始演示 <kbd>F5</kbd></button>
+            <div class="menu-sep"></div>
+            <button class="menu-item" data-cmd="settings" role="menuitem">设置…</button>
+          </div>
+        </div>
+        <button class="qa-btn" id="btn-save" title="保存文档（Ctrl+S）"><span class="qa-ico">▥</span>保存</button>
+        <button class="qa-btn qa-icon" id="btn-undo" disabled title="撤销（Ctrl+Z）">↶</button>
+        <button class="qa-btn qa-icon" id="btn-redo" disabled title="重做（Ctrl+Y）">↷</button>
+        <span id="dirty-state" class="save-state clean">已保存</span>
       </div>
-      <div class="slide-list" id="slide-list">
-        <div class="hint">新建或打开文档后显示</div>
-      </div>
-      <div class="outline">
-        <h3>本页大纲</h3>
-        <div id="outline-list"><span class="muted">—</span></div>
-      </div>
+      <div class="tab-row" role="tablist" aria-label="功能区选项卡">
+
+      <button class="tab active" data-tab="start" role="tab" aria-selected="true">开始</button>
+      <button class="tab" data-tab="insert" role="tab" aria-selected="false">插入</button>
+      <button class="tab" data-tab="data" role="tab" aria-selected="false">数据</button>
+      <button class="tab" data-tab="annot" role="tab" aria-selected="false">标注</button>
+      <button class="tab" data-tab="design" role="tab" aria-selected="false">设计</button>
+      <button class="tab" data-tab="view" role="tab" aria-selected="false">视图</button>
+      <button class="tab" data-tab="help" role="tab" aria-selected="false">帮助</button>
+          </div>
+      <span class="tb-spacer"></span>
+      <span class="qa-doc-title" id="qa-doc-title" title="当前文档标题"></span>
     </div>
 
-    <!-- 中间：画布 + 备注 -->
-    <div class="center">
-      <div class="stage-wrap" id="stage-wrap">
-        <div class="hint" style="margin:auto;text-align:center;padding:24px;">
-          新建或打开一个 <code>.hb</code> 文档开始编辑。<br />
-          拖动块改位置 · 双击文本块改文字 · 左侧「+ 新页」加幻灯片。
+    <!-- 简化功能区（单行工具带） -->
+    <div class="ribbon">
+      <div class="ribbon-panel active" data-panel="start" role="tabpanel">
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="new"><span class="ico">＋</span>新建</button>
+            <button class="rbtn" data-cmd="open"><span class="ico">▤</span>打开</button>
+            <button class="rbtn" data-cmd="save"><span class="ico">▥</span>保存</button>
+            <button class="rbtn" data-cmd="demo"><span class="ico">▣</span>示例</button>
+          </div>
+          <div class="rgroup-title">文档</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="add-slide"><span class="ico">＋</span>新页</button>
+            <button class="rbtn" id="btn-present"><span class="ico">▶</span>演示</button>
+          </div>
+          <div class="rgroup-title">幻灯片</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" id="btn-add-text"><span class="ico">T</span>文本块</button>
+            <button class="rbtn" id="btn-add-image"><span class="ico">▧</span>图片块</button>
+            <button class="rbtn" id="btn-import-image"><span class="ico">⇪</span>导入图片</button>
+          </div>
+          <div class="rgroup-title">插入</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="add-header">页眉</button>
+            <button class="rbtn" data-cmd="add-footer">页脚</button>
+            <button class="rbtn" data-cmd="add-caption">图题</button>
+            <button class="rbtn" data-cmd="add-refs">参考文献</button>
+          </div>
+          <div class="rgroup-title">版式件</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" id="btn-refresh-data"><span class="ico">↻</span>刷新数据</button>
+            <button class="rbtn" id="btn-delete"><span class="ico">⌫</span>删除选中</button>
+          </div>
+          <div class="rgroup-title">编辑与数据</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" id="btn-copy" data-label="复制"><span class="ico">⎘</span>复制</button>
+            <button class="rbtn" id="btn-cut" data-label="剪切"><span class="ico">✂</span>剪切</button>
+            <button class="rbtn" id="btn-paste" data-label="粘贴"><span class="ico">⎗</span>粘贴</button>
+            <button class="rbtn" id="btn-duplicate" data-label="快速复制"><span class="ico">⧉</span>快速复制</button>
+          </div>
+          <div class="rgroup-title">剪贴板</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <select id="text-style" class="rselect" title="文本样式（作用于选中文本块）" data-label="样式">
+              <option value="h1">标题</option>
+              <option value="h2">副标题</option>
+              <option value="body" selected>正文</option>
+              <option value="note">说明</option>
+            </select>
+            <button class="rbtn rbtn-icon" id="btn-bold" title="加粗（Ctrl+B）" data-label="加粗"><b>B</b></button>
+            <button class="rbtn rbtn-icon" id="btn-align-left" title="文本左对齐" data-label="文本左对齐"><span class="ico">⇤</span></button>
+            <button class="rbtn rbtn-icon" id="btn-align-center" title="文本居中" data-label="文本居中"><span class="ico">↔</span></button>
+            <button class="rbtn rbtn-icon" id="btn-align-right" title="文本右对齐" data-label="文本右对齐"><span class="ico">⇥</span></button>
+            <select id="text-color" class="rselect" title="文字颜色（作用于选中文本块）" data-label="颜色">
+              <option value="">墨色</option>
+              <option value="primary">活字朱</option>
+              <option value="info">靛蓝</option>
+              <option value="success">翠绿</option>
+              <option value="warning">琥珀</option>
+              <option value="danger">绯红</option>
+              <option value="purple">绛紫</option>
+              <option value="gray">灰</option>
+            </select>
+          </div>
+          <div class="rgroup-title">文本</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn rbtn-icon" id="btn-arr-left" title="左对齐（相对选区/画布）" data-label="左对齐"><span class="ico">⇤</span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-hcenter" title="水平居中" data-label="水平居中"><span class="ico">↔</span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-right" title="右对齐" data-label="右对齐"><span class="ico">⇥</span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-top" title="顶对齐" data-label="顶对齐"><span class="ico">⤒</span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-vcenter" title="垂直居中" data-label="垂直居中"><span class="ico">↕</span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-bottom" title="底对齐" data-label="底对齐"><span class="ico">⤓</span></button>
+            <button class="rbtn rbtn-icon" id="btn-dist-h" title="水平等距分布（≥3 块）" data-label="水平分布"><span class="ico">⋯</span></button>
+            <button class="rbtn rbtn-icon" id="btn-dist-v" title="垂直等距分布（≥3 块）" data-label="垂直分布"><span class="ico">⋮</span></button>
+            <button class="rbtn rbtn-icon" id="btn-same-w" title="等宽（≥2 块）" data-label="等宽"><span class="ico">⇹</span></button>
+            <button class="rbtn rbtn-icon" id="btn-same-h" title="等高（≥2 块）" data-label="等高"><span class="ico">⇳</span></button>
+            <button class="rbtn rbtn-icon" id="btn-z-front" title="置于顶层" data-label="置于顶层"><span class="ico">⤒</span></button>
+            <button class="rbtn rbtn-icon" id="btn-z-back" title="置于底层" data-label="置于底层"><span class="ico">⤓</span></button>
+            <button class="rbtn rbtn-icon" id="btn-z-raise" title="上移一层" data-label="上移一层"><span class="ico">↑</span></button>
+            <button class="rbtn rbtn-icon" id="btn-z-lower" title="下移一层" data-label="下移一层"><span class="ico">↓</span></button>
+            <button class="rbtn" id="btn-lock" title="锁定 / 解锁选中块" data-label="锁定"><span class="ico">▣</span>锁定</button>
+          </div>
+          <div class="rgroup-title">排列</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" id="btn-export-center" data-cmd="export-center"><span class="ico">⇩</span>导出中心</button>
+            <button class="rbtn" id="btn-export-pptx"><span class="ico">⇩</span>导出 PPTX</button>
+            <button class="rbtn" id="btn-export-pdf"><span class="ico">⇩</span>导出 PDF</button>
+          </div>
+          <div class="rgroup-title">导出</div>
         </div>
       </div>
+
+      <div class="ribbon-panel" data-panel="insert" role="tabpanel">
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="add-text"><span class="ico">T</span>文本块</button>
+            <button class="rbtn" data-cmd="add-image"><span class="ico">▧</span>图片块</button>
+            <button class="rbtn" data-cmd="import-image"><span class="ico">⇪</span>导入图片</button>
+            <button class="rbtn" id="btn-add-table" data-label="表格块"><span class="ico">▦</span>表格块</button>
+            <button class="rbtn" id="btn-add-table-script" data-label="脚本表格"><span class="ico">ƒ</span>脚本表格</button>
+          </div>
+          <div class="rgroup-title">内容</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" id="btn-add-slide"><span class="ico">＋</span>新建页</button>
+            <button class="rbtn" id="btn-add-header">页眉</button>
+            <button class="rbtn" id="btn-add-footer">页脚</button>
+            <button class="rbtn" id="btn-add-caption">图题</button>
+            <button class="rbtn" id="btn-add-refs">参考文献</button>
+            <button class="rbtn" id="btn-apply-chrome">应用到所有页</button>
+          </div>
+          <div class="rgroup-title">页面与版式件</div>
+        </div>
+      </div>
+
+      <div class="ribbon-panel" data-panel="data" role="tabpanel">
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn primary" id="btn-refresh-data-side"><span class="ico">↻</span>刷新数据并出图</button>
+            <button class="rbtn" data-cmd="refresh-data"><span class="ico">↻</span>刷新全部</button>
+          </div>
+          <div class="rgroup-title">刷新</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="pane-data"><span class="ico">▦</span>数据源与缓存</button>
+            <button class="rbtn" data-cmd="pane-annot"><span class="ico">◎</span>标注规则</button>
+            <button class="rbtn" data-cmd="pane-script"><span class="ico">&lt;/&gt;</span>计算脚本</button>
+          </div>
+          <div class="rgroup-title">工作台</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn primary" id="btn-add-source-ribbon"><span class="ico">＋</span>添加数据源</button>
+            <button class="rbtn" data-cmd="add-table"><span class="ico">▦</span>内置表格</button>
+            <button class="rbtn" id="btn-add-table-script-ribbon"><span class="ico">ƒ</span>脚本表格</button>
+          </div>
+          <div class="rgroup-title">数据源与表格</div>
+        </div>
+      </div>
+
+      <div class="ribbon-panel" data-panel="annot" role="tabpanel">
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn primary" data-cmd="pane-annot"><span class="ico">◎</span>规则管理器</button>
+            <button class="rbtn" data-cmd="pane-data"><span class="ico">▦</span>查看数据源</button>
+          </div>
+          <div class="rgroup-title">标注</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <span class="ribbon-field">模板（峰值 / 高于均值 / 低于阈值 / 区间）与公式校验在右侧「标注」窗格（U3 完善）</span>
+          </div>
+          <div class="rgroup-title">提示</div>
+        </div>
+      </div>
+
+      <div class="ribbon-panel" data-panel="design" role="tabpanel">
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <span class="ribbon-field">默认页眉 <input type="text" id="layout-header-text" placeholder="新增页眉时使用" /></span>
+            <label class="chk ribbon-field"><input type="checkbox" id="layout-header-page" /> 右侧显示页码</label>
+          </div>
+          <div class="rgroup-title">版式默认值 · 页眉</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <span class="ribbon-field">默认页脚 <input type="text" id="layout-footer-text" placeholder="新增页脚时使用" /></span>
+          </div>
+          <div class="rgroup-title">版式默认值 · 页脚</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <div class="theme-cards" id="theme-cards"></div>
+          </div>
+          <div class="rgroup-title">文档主题</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <label class="chk ribbon-field">画布背景
+              <select id="doc-bg-select" class="rselect" title="画布背景">
+                <option value="">主题默认</option>
+                <option value="#FFFFFF">白</option>
+                <option value="#FBF9F4">浅纸</option>
+                <option value="#1C1E22">深色</option>
+              </select>
+            </label>
+            <label class="chk ribbon-field" title="显示 12 列浅色栅格（仅编辑态，不导出）"><input type="checkbox" id="chk-doc-grid" /> 显示网格</label>
+          </div>
+          <div class="rgroup-title">画布</div>
+        </div>
+      </div>
+
+      <div class="ribbon-panel" data-panel="view" role="tabpanel">
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="notes-toggle"><span class="ico">▤</span>备注栏</button>
+            <button class="rbtn" id="btn-prev"><span class="ico">◀</span>上一页</button>
+            <button class="rbtn" id="btn-next"><span class="ico">▶</span>下一页</button>
+          </div>
+          <div class="rgroup-title">显示与翻页</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="zoom-out"><span class="ico">−</span>缩小</button>
+            <button class="rbtn" data-cmd="zoom-in"><span class="ico">+</span>放大</button>
+            <button class="rbtn" data-cmd="zoom-fit">适应窗口</button>
+            <button class="rbtn" data-cmd="present"><span class="ico">▶</span>演示</button>
+            <button class="rbtn" id="btn-present-speaker"><span class="ico">▣</span>演讲者视图</button>
+          </div>
+          <div class="rgroup-title">缩放与演示</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <label class="chk ribbon-field" title="拖动/缩放时吸附到画布与其他块的边与中线（拖动时按 Alt 临时关闭）"><input type="checkbox" id="chk-snap" checked /> 吸附参考线</label>
+          </div>
+          <div class="rgroup-title">辅助</div>
+        </div>
+      </div>
+
+      <div class="ribbon-panel" data-panel="help" role="tabpanel">
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" data-cmd="demo"><span class="ico">▣</span>打开示例</button>
+            <button class="rbtn" id="btn-replay-onboard"><span class="ico">?</span>重播引导</button>
+            <button class="rbtn" data-cmd="settings"><span class="ico">⚙</span>设置与探针</button>
+          </div>
+          <div class="rgroup-title">帮助</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <span class="ribbon-field">活板 v0.0.2 · 工作台 U5 · 快捷键总表与命令面板在 U6 提供</span>
+          </div>
+          <div class="rgroup-title">版本</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主区：左导航 / 画布+备注 / 右图标栏+任务窗格 -->
+  <div class="shell-main">
+    <aside class="left">
+      <div class="left-tabs" role="tablist" aria-label="导航视图">
+        <button class="left-tab active" data-left="slides" role="tab" aria-selected="true">幻灯片</button>
+        <button class="left-tab" data-left="outline" role="tab" aria-selected="false">大纲</button>
+      </div>
+      <div class="left-body" data-left-body="slides">
+        <div class="left-head"><h2>页面</h2></div>
+        <div class="slide-list" id="slide-list">
+          <div class="hint">新建或打开文档后显示</div>
+        </div>
+      </div>
+      <div class="left-body" data-left-body="outline" hidden>
+        <div class="left-head"><h2>大纲</h2></div>
+        <div class="outline-list" id="outline-list"><span class="muted">—</span></div>
+      </div>
+    </aside>
+
+    <section class="center">
+      <div class="welcome-layer" id="welcome">
+        <div class="welcome">
+          <div class="welcome-head">
+            <span class="welcome-logo">活</span>
+            <div>
+              <h1>活板</h1>
+              <p class="welcome-sub">可编程的数据看板文档 · 新建或打开 <code>.hb</code> 开始</p>
+            </div>
+          </div>
+          <div class="welcome-actions">
+            <button class="wbtn primary" data-cmd="open">打开文档…</button>
+            <button class="wbtn" data-cmd="demo">打开示例</button>
+          </div>
+          <div class="welcome-templates">
+            <div class="welcome-sec-title">新建</div>
+            <div class="template-cards" id="template-cards"></div>
+            <div class="welcome-note">模板自带冻结数据，可在「数据」窗格替换为自己的 CSV</div>
+          </div>
+          <div class="welcome-recent">
+            <div class="welcome-recent-title">最近文件</div>
+            <div class="welcome-recent-list" id="welcome-recent-list"><div class="hint">暂无最近文件</div></div>
+          </div>
+          <div class="welcome-tip">拖动块改位置 · 双击文本块改文字 · 左侧「新页」加幻灯片</div>
+          <div class="welcome-version">活板 v0.0.2</div>
+          <div class="onboard" id="onboard" hidden>
+            <div class="ob-step" id="ob-step"></div>
+            <div class="ob-actions">
+              <button id="ob-skip">跳过</button>
+              <button id="ob-next" class="primary">下一步</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="stage-wrap" id="stage-wrap"></div>
       <div class="notes-bar">
         <div class="nb-head">
           <h2>演讲者备注</h2>
@@ -346,163 +639,471 @@
         </div>
         <textarea id="notes" placeholder="本页备注，不出现在画布与导出的 PDF / PPTX 中；演示模式按 N 可显示" disabled></textarea>
       </div>
-    </div>
+    </section>
 
-    <!-- 右侧：文档 / 结构 / 探针 -->
-    <div class="side">
-      <div class="card">
-        <h2>文档</h2>
-        <div class="row"><input type="text" id="doc-path" style="width:100%" value="" placeholder=".hb 文档路径（或点「示例」打开内置演示）" /></div>
-        <div class="row"><label>标题</label><input type="text" id="doc-title" style="flex:1" /></div>
-        <div class="row"><label>画布</label>
-          <select id="doc-canvas"><option value="slide-16x9">16:9 幻灯片</option><option value="print-a4">A4 打印（暂不渲染）</option></select>
-        </div>
-        <div class="row"><label>导出</label><input type="text" id="export-path" style="flex:1;min-width:0" placeholder="默认同目录同名 .pptx" /></div>
-        <div class="row"><span id="doc-status" class="muted">—</span></div>
+    <aside class="right">
+      <div class="rail" role="tablist" aria-label="任务窗格">
+        <button class="rail-btn active" data-pane="props" aria-pressed="true" title="属性（Alt+1）"><span class="rico">≡</span><span class="rtxt">属性</span></button>
+        <button class="rail-btn" data-pane="data" aria-pressed="false" title="数据（Alt+2）"><span class="rico">▦</span><span class="rtxt">数据</span></button>
+        <button class="rail-btn" data-pane="annot" aria-pressed="false" title="标注（Alt+3）"><span class="rico">◎</span><span class="rtxt">标注</span></button>
+        <button class="rail-btn" data-pane="script" aria-pressed="false" title="脚本（Alt+4）"><span class="rico">&lt;/&gt;</span><span class="rtxt">脚本</span></button>
       </div>
+      <div class="pane-wrap" id="pane-wrap">
+        <section class="task-pane active" data-pane="props">
+          <div class="pane-head"><h2>属性</h2><button class="pane-close" data-pane-close title="收起窗格">✕</button></div>
+          <div class="pane-body">
+            <div id="block-opt-hint" class="hint">未选中块时下方显示本页结构；选中块后显示对应类型的属性与精确位置。</div>
 
-      <div class="card">
-        <h2>版式件</h2>
-        <div class="hint" style="margin-bottom:6px">
-          页眉 / 页脚 / 图题 / 参考文献属 <code>layout</code> 层，数据刷新不影响；双击画布上的块就地编辑。
-          文字支持占位符 <code>{page}</code> <code>{total}</code> <code>{title}</code>，展示时自动替换、保存仍是原文。
-        </div>
-        <div class="row" style="gap:4px">
-          <button id="btn-add-header">+ 页眉</button>
-          <button id="btn-add-footer">+ 页脚</button>
-          <button id="btn-add-caption">+ 图题</button>
-          <button id="btn-add-refs">+ 参考文献</button>
-        </div>
-        <div class="row"><button id="btn-apply-chrome" style="width:100%">把本页页眉页脚应用到所有页</button></div>
-        <div class="row"><label>默认页眉</label><input type="text" id="layout-header-text" style="flex:1;min-width:0" placeholder="新增页眉时使用" /></div>
-        <div class="row"><label class="chk"><input type="checkbox" id="layout-header-page" /> 默认页眉右侧显示页码</label></div>
-        <div class="row"><label>默认页脚</label><input type="text" id="layout-footer-text" style="flex:1;min-width:0" placeholder="新增页脚时使用" /></div>
-        <div class="sep-line"></div>
-        <div id="block-opt-hint" class="hint">选中图题 / 页眉 / 参考文献块后可改编号、页码等选项</div>
-        <div id="opt-caption" style="display:none">
-          <div class="row"><label>前缀</label>
-            <select id="opt-cap-prefix" style="flex:1;min-width:0">
-              <option value="图">图</option><option value="表">表</option><option value="">无前缀（不编号）</option>
-            </select>
+            <div id="prop-ctx" style="display:none">
+              <div class="prop-ctx-head"><span class="pane-section-title" id="prop-ctx-title">块属性</span><span id="prop-ctx-id" class="prop-id"></span></div>
+              <div class="prop-grid">
+                <label for="prop-x">X %</label><input type="number" id="prop-x" step="0.1" />
+                <label for="prop-y">Y %</label><input type="number" id="prop-y" step="0.1" />
+                <label for="prop-w">宽 %</label><input type="number" id="prop-w" step="0.1" min="2" />
+                <label for="prop-h">高 %</label><input type="number" id="prop-h" step="0.1" min="2" />
+              </div>
+              <div class="row"><label class="chk"><input type="checkbox" id="prop-lock" /> 锁定块（不可拖动 / 缩放 / 编辑）</label></div>
+            </div>
+
+            <div id="opt-multi" style="display:none">
+              <div class="pane-section-title">多选排列</div>
+              <div class="prop-btn-grid">
+                <button id="opt-arr-left" title="左对齐">左对齐</button>
+                <button id="opt-arr-hcenter" title="水平居中">水平居中</button>
+                <button id="opt-arr-right" title="右对齐">右对齐</button>
+                <button id="opt-arr-top" title="顶对齐">顶对齐</button>
+                <button id="opt-arr-vcenter" title="垂直居中">垂直居中</button>
+                <button id="opt-arr-bottom" title="底对齐">底对齐</button>
+                <button id="opt-dist-h" title="水平等距分布（≥3 块）">水平等距</button>
+                <button id="opt-dist-v" title="垂直等距分布（≥3 块）">垂直等距</button>
+                <button id="opt-same-w" title="统一宽度（≥2 块）">统一宽度</button>
+                <button id="opt-same-h" title="统一高度（≥2 块）">统一高度</button>
+              </div>
+              <div class="hint">对齐/分布相对选区包围框；锁定块不参与。</div>
+            </div>
+
+            <div id="opt-text" style="display:none">
+              <div class="pane-section-title">文本格式</div>
+              <div class="row"><label>样式</label>
+                <select id="opt-text-style" style="flex:1;min-width:0">
+                  <option value="h1">标题</option><option value="h2">副标题</option>
+                  <option value="body">正文</option><option value="note">说明</option>
+                </select>
+              </div>
+              <div class="row"><label>文字色</label>
+                <select id="opt-text-color" style="flex:1;min-width:0">
+                  <option value="">墨色</option>
+                  <option value="primary">活字朱</option><option value="info">靛蓝</option>
+                  <option value="success">翠绿</option><option value="warning">琥珀</option>
+                  <option value="danger">绯红</option><option value="purple">绛紫</option><option value="gray">灰</option>
+                </select>
+              </div>
+              <div class="prop-btn-grid">
+                <button id="opt-text-bold" title="加粗（Ctrl+B）"><b>B</b> 加粗</button>
+                <button id="opt-align-left" title="左对齐">左对齐</button>
+                <button id="opt-align-center" title="居中">居中</button>
+                <button id="opt-align-right" title="右对齐">右对齐</button>
+              </div>
+            </div>
+
+            <div id="opt-image" style="display:none">
+              <div class="pane-section-title">图片</div>
+              <div class="row"><label>资源</label><span id="opt-image-asset" class="file-pill" style="flex:1;min-width:0">—</span></div>
+              <div class="row"><label>替换</label><button id="opt-image-replace" style="flex:1">选择图片…</button></div>
+              <div class="row"><label>替代文字</label><input type="text" id="opt-image-alt" style="flex:1;min-width:0" placeholder="用于无障碍与导出说明" /></div>
+            </div>
+
+            <div id="opt-chart" style="display:none">
+              <div class="pane-section-title">图表数据</div>
+              <div class="row"><label>数据源</label><select id="opt-chart-source" style="flex:1;min-width:0"></select></div>
+              <div class="row"><label>图表类型</label>
+                <select id="opt-chart-type" style="flex:1;min-width:0">
+                  <option value="bar">柱状图</option><option value="line">折线图</option>
+                  <option value="scatter">散点图</option><option value="waterfall">瀑布图</option>
+                </select>
+              </div>
+              <div class="row"><label>标签列</label><select id="opt-chart-label" style="flex:1;min-width:0"></select></div>
+              <div class="row"><label>数值列</label><select id="opt-chart-value" style="flex:1;min-width:0"></select></div>
+              <div class="row"><label>标题</label><input type="text" id="opt-chart-title" style="flex:1;min-width:0" placeholder="空则使用脚本或默认标题" /></div>
+              <div class="prop-btn-grid">
+                <button id="opt-chart-refresh" class="primary">刷新此图</button>
+                <button id="opt-chart-script-open">编辑计算脚本</button>
+              </div>
+              <div id="opt-chart-status" class="hint">—</div>
+            </div>
+
+            <div id="opt-table" style="display:none">
+              <div class="pane-section-title">表格设置</div>
+              <div class="row"><label>计算方式</label>
+                <select id="opt-table-producer" style="flex:1;min-width:0">
+                  <option value="builtin">内置渲染（选列 / 排序 / 限行）</option>
+                  <option value="script">脚本计算（输出 table JSON）</option>
+                  <option value="static">静态表（内联数据）</option>
+                </select>
+              </div>
+              <div class="row"><label>数据源</label><select id="opt-table-source" style="flex:1;min-width:0"></select></div>
+              <div class="row" id="opt-table-script-row"><label>脚本</label><select id="opt-table-script" style="flex:1;min-width:0"></select></div>
+              <div class="row"><label>展示列</label><div id="opt-table-cols" class="col-checks"></div></div>
+              <div class="row"><label>排序</label>
+                <select id="opt-table-sort-col" style="flex:1;min-width:0"></select>
+                <select id="opt-table-sort-order" style="width:64px"><option value="asc">升序</option><option value="desc">降序</option></select>
+              </div>
+              <div class="row"><label>行数上限</label>
+                <select id="opt-table-maxrows" style="flex:1;min-width:0">
+                  <option value="10">10 行</option><option value="20">20 行</option>
+                  <option value="50">50 行</option><option value="200">200 行</option>
+                </select>
+              </div>
+              <div class="row"><label>外观</label>
+                <label class="chk"><input type="checkbox" id="opt-table-header" /> 表头</label>
+                <label class="chk"><input type="checkbox" id="opt-table-zebra" /> 斑马纹</label>
+              </div>
+              <div class="row"><label>密度</label>
+                <select id="opt-table-density" style="flex:1;min-width:0">
+                  <option value="compact">紧凑</option><option value="normal">标准</option><option value="loose">宽松</option>
+                </select>
+              </div>
+              <div class="row"><label>标题</label><input type="text" id="opt-table-title" style="flex:1;min-width:0" placeholder="可选，显示在表格上方" /></div>
+              <div class="prop-btn-grid">
+                <button id="opt-table-refresh" class="primary">刷新表格</button>
+                <button id="opt-table-edit-script">编辑脚本</button>
+              </div>
+              <div id="opt-table-status" class="hint">—</div>
+            </div>
+
+            <div id="opt-caption" style="display:none">
+              <div class="pane-section-title">图题</div>
+              <div class="row"><label>前缀</label>
+                <select id="opt-cap-prefix" style="flex:1;min-width:0">
+                  <option value="图">图</option><option value="表">表</option><option value="">无前缀（不编号）</option>
+                </select>
+              </div>
+              <div class="row"><label class="chk"><input type="checkbox" id="opt-cap-number" checked /> 页内自动编号（图 1 / 表 1 …）</label></div>
+            </div>
+            <div id="opt-header" style="display:none">
+              <div class="pane-section-title">页眉</div>
+              <div class="row"><label class="chk"><input type="checkbox" id="opt-header-page" /> 右侧显示页码</label></div>
+            </div>
+            <div id="opt-refs" style="display:none">
+              <div class="pane-section-title">参考文献</div>
+              <div class="row"><label>标题</label><input type="text" id="opt-refs-title" style="flex:1;min-width:0" /></div>
+              <div class="hint">条目在画布上双击编辑：每行一条，Ctrl+Enter 或点击别处保存。</div>
+            </div>
+
+            <div class="sep-line"></div>
+            <div class="pane-section-title">本页结构</div>
+            <div class="tree" id="tree"></div>
           </div>
-          <div class="row"><label class="chk"><input type="checkbox" id="opt-cap-number" checked /> 页内自动编号（图 1 / 表 1 …）</label></div>
-        </div>
-        <div id="opt-header" style="display:none">
-          <div class="row"><label class="chk"><input type="checkbox" id="opt-header-page" /> 右侧显示页码</label></div>
-        </div>
-        <div id="opt-refs" style="display:none">
-          <div class="row"><label>标题</label><input type="text" id="opt-refs-title" style="flex:1;min-width:0" /></div>
-          <div class="hint">条目在画布上双击编辑：每行一条，Ctrl+Enter 或点击别处保存。</div>
-        </div>
-      </div>
+        </section>
 
-      <div class="card">
-        <h2>数据管线</h2>
-        <div class="hint" style="margin-bottom:6px">填 CSV 与图表列，点工具栏「刷新数据」</div>
-        <div class="row"><label>CSV</label><input type="text" id="ds-csv" style="flex:1;min-width:0" value="" placeholder="打开文档后自动填入，或填 CSV 绝对路径" /></div>
-        <div class="row"><label>源ID</label><input type="text" id="ds-source" style="flex:1;min-width:0" value="src1" /></div>
-        <div class="row"><label>资产</label><input type="text" id="ds-asset" style="flex:1;min-width:0" value="assets/chart1.svg" /></div>
-        <div class="row"><label>类型</label>
-          <select id="ds-chart-type"><option value="bar">柱状</option><option value="line">折线</option></select>
-        </div>
-        <div class="row"><label>标签列</label><input type="text" id="ds-label" style="flex:1;min-width:0" value="region" /></div>
-        <div class="row"><label>数值列</label><input type="text" id="ds-value" style="flex:1;min-width:0" value="revenue" /></div>
-        <div class="row"><button id="btn-refresh-data-side" class="primary" style="width:100%">刷新数据并出图</button></div>
-        <div class="row"><label class="chk"><input type="checkbox" id="ds-watch" checked /> 监听 CSV 变化自动刷新</label></div>
-        <div class="row"><span id="watch-status" class="muted">未监听</span></div>
-        <div class="row"><span id="dv-status" class="muted">—</span></div>
-      </div>
+        <section class="task-pane" data-pane="data">
+          <div class="pane-head"><h2>数据工作台</h2><button class="pane-close" data-pane-close title="收起窗格">✕</button></div>
+          <div class="pane-body">
+            <div class="hint">管理数据源、预览缓存并发起刷新；块通过「数据源 → 生产器（内置/脚本）→ 块」消费数据。</div>
 
-      <div class="card">
-        <h2>脚本与模板</h2>
-        <div class="hint" style="margin-bottom:6px">
-          脚本存包内 <code>scripts/*.py</code>，从环境变量读 <code>HUOBAN_INPUT</code>（数据缓存 JSON）与
-          <code>HUOBAN_OUTPUT</code>（输出 SVG 路径），另有 <code>HUOBAN_WIDTH/HEIGHT/TITLE/LABEL_COLUMN/VALUE_COLUMN</code>。
-          点右缘竖条或「编辑脚本」展开可折叠编辑器。
-        </div>
-        <div class="row"><label>模板</label><select id="tpl-select" style="flex:1;min-width:0"><option value="">加载中…</option></select></div>
-        <div class="row"><button id="btn-tpl-insert" class="primary" style="width:100%">插入模板为脚本</button></div>
-        <div class="row"><label>计算</label><select id="ds-script" style="flex:1;min-width:0"><option value="">（不使用脚本 · 内置图表）</option></select></div>
-        <div class="row" style="gap:4px">
-          <button id="btn-script-edit" style="flex:1">编辑脚本</button>
-          <button id="btn-script-new" style="flex:1">新建空白</button>
-        </div>
-        <div class="row"><span id="script-status" class="muted">—</span></div>
-      </div>
+            <div class="pane-section-head"><span class="pane-section-title">数据源</span><button id="btn-add-source" class="pane-mini" title="添加 CSV 数据源">＋ 添加数据源</button></div>
+            <div id="source-list" class="source-list"><div class="hint">还没有数据源。点「添加数据源」选择 CSV 开始。</div></div>
+            <div id="source-error" class="source-error" hidden></div>
 
-      <div class="card">
-        <h2>标注规则</h2>
-        <div class="hint" style="margin-bottom:6px">
-          公式化标注：对数据视图求值后叠加到图表块（如 <code>y == max(y)</code>、<code>y &gt; 40</code>）。
-          可用：<code>abs/min/max/round/clamp/pct/len/coalesce</code> 与列聚合 <code>max(y)</code>。
-        </div>
-        <div class="row"><label>目标</label><select id="an-target" style="flex:1;min-width:0"></select></div>
-        <div class="row"><label>作用域</label>
-          <select id="an-scope" style="flex:1;min-width:0">
-            <option value="point">point（数据点）</option>
-            <option value="cell">cell（单元格/数据点）</option>
-            <option value="series">series（整条序列）</option>
-            <option value="whole">whole（整份数据）</option>
-          </select>
-        </div>
-        <div class="row"><label>when</label><input type="text" id="an-when" style="flex:1;min-width:0" placeholder="y == max(y)" /></div>
-        <div class="row"><label>do</label>
-          <select id="an-kind" style="flex:1;min-width:0">
-            <option value="marker">marker（箭头/点标记）</option>
-            <option value="highlight">highlight（高亮圈）</option>
-            <option value="label">label（文字标签）</option>
-          </select>
-        </div>
-        <div class="row"><label>标签</label><input type="text" id="an-label" style="flex:1;min-width:0" placeholder="峰值" /></div>
-        <div class="row"><label>颜色</label><input type="text" id="an-fill" style="flex:1;min-width:0" placeholder="#FFE5E5" /></div>
-        <div class="row"><button id="btn-add-rule" class="primary" style="width:100%">添加规则</button></div>
-        <div id="rule-list" class="rule-list"></div>
-        <div class="row"><span id="an-status" class="muted">—</span></div>
-      </div>
+            <div class="pane-section-head"><span class="pane-section-title">数据预览</span><span id="source-preview-meta" class="muted">—</span></div>
+            <div id="source-preview" class="source-preview"><div class="hint">暂无数据视图。</div></div>
+            <div id="source-fields" class="field-chips"></div>
 
-      <div class="card">
-        <h2>本页结构</h2>
-        <div class="tree" id="tree"></div>
-      </div>
+            <div class="pane-section-title">图表映射（快速出图）</div>
+            <div class="row"><label>数据文件</label>
+              <span id="ds-file-name" class="file-pill" title="未选择 CSV">未选择</span>
+              <button id="btn-pick-csv" title="选择 CSV 数据文件">选择…</button>
+            </div>
+            <div class="row"><label>类型</label>
+              <select id="ds-chart-type" style="flex:1;min-width:0">
+                <option value="bar">柱状</option><option value="line">折线</option>
+                <option value="scatter">散点</option><option value="waterfall">瀑布</option>
+              </select>
+            </div>
+            <div class="row"><label>标签列</label><input type="text" id="ds-label" style="flex:1;min-width:0" value="region" /></div>
+            <div class="row"><label>数值列</label><input type="text" id="ds-value" style="flex:1;min-width:0" value="revenue" /></div>
+            <div class="row"><button class="primary" data-cmd="refresh-side" style="width:100%">刷新数据并出图</button></div>
+            <div class="row"><label class="chk"><input type="checkbox" id="ds-watch" checked /> 监听 CSV 变化自动刷新</label></div>
+            <div class="row"><span id="watch-status" class="muted">未监听</span></div>
+            <div class="row"><span id="dv-status" class="muted">—</span></div>
+            <div class="row"><button id="btn-add-table-from-data" style="width:100%">用当前数据视图插入表格块</button></div>
+          </div>
+        </section>
 
-      <div class="card">
-        <h2>回归探针</h2>
-        <div class="row">UI→Rust <span id="ping-status" class="badge wait">…</span></div>
-        <div class="row">Rust→Python <span id="sidecar-status" class="badge wait">…</span></div>
-        <div class="row"><button id="rerun">重新检测</button></div>
-        <pre id="probe-detail"></pre>
+        <section class="task-pane" data-pane="annot">
+          <div class="pane-head"><h2>标注</h2><button class="pane-close" data-pane-close title="收起窗格">✕</button></div>
+          <div class="pane-body">
+            <div class="hint">公式化标注：对数据视图求值后叠加到图表块（如 <code>y == max(y)</code>、<code>y &gt; 40</code>）。可用：<code>abs/min/max/round/clamp/pct/len/coalesce</code> 与列聚合 <code>max(y)</code>。</div>
+            <div class="row"><label>模板</label>
+              <select id="an-template" style="flex:1;min-width:0">
+                <option value="">自定义规则</option>
+                <option value="peak">峰值：y == max(y) · 标记「峰值」</option>
+                <option value="above_avg">高于均值：y &gt; avg(y) · 高亮</option>
+                <option value="below">低于阈值：y &lt; 200 · 高亮</option>
+                <option value="between">区间 200–400：y &gt;= 200 &amp;&amp; y &lt;= 400 · 高亮</option>
+                <option value="cell_high">表格高值单元格：value &gt; 400 · 高亮</option>
+                <option value="cell_label">表格标签单元格：col == "region" · 标记</option>
+              </select>
+            </div>
+            <div class="row"><label>目标</label><select id="an-target" style="flex:1;min-width:0"></select></div>
+            <div class="row"><label>作用域</label>
+              <select id="an-scope" style="flex:1;min-width:0">
+                <option value="point">point（数据点）</option>
+                <option value="cell">cell（单元格/数据点）</option>
+                <option value="series">series（整条序列）</option>
+                <option value="whole">whole（整份数据）</option>
+              </select>
+            </div>
+            <div class="row"><label>when</label><input type="text" id="an-when" style="flex:1;min-width:0" placeholder="y == max(y)" /></div>
+            <div class="row"><label>do</label>
+              <select id="an-kind" style="flex:1;min-width:0">
+                <option value="marker">marker（箭头/点标记）</option>
+                <option value="highlight">highlight（高亮圈）</option>
+                <option value="label">label（文字标签）</option>
+              </select>
+            </div>
+            <div class="row"><label>标签</label><input type="text" id="an-label" style="flex:1;min-width:0" placeholder="峰值" /></div>
+            <div class="row"><label>颜色</label><input type="text" id="an-fill" style="flex:1;min-width:0" placeholder="#FFE5E5" /></div>
+            <div class="row"><button id="btn-add-rule" class="primary" style="width:100%">添加规则</button></div>
+            <div id="rule-list" class="rule-list"></div>
+            <div class="row"><span id="an-status" class="muted">—</span></div>
+          </div>
+        </section>
+
+        <section class="task-pane" data-pane="script">
+          <div class="pane-head"><h2>脚本</h2><button class="pane-close" data-pane-close title="收起窗格">✕</button></div>
+          <div class="pane-body">
+            <div class="row"><label>模板</label><select id="tpl-select" style="flex:1;min-width:0"><option value="">加载中…</option></select></div>
+            <div class="row"><button id="btn-tpl-insert" class="primary" style="width:100%">插入模板为脚本</button></div>
+            <div class="sp-sec-title">包内脚本 <span id="sp-file-count" class="sp-count">0</span></div>
+            <div id="script-file-list" class="sp-file-list"></div>
+            <div class="row"><label>计算</label><select id="ds-script" style="flex:1;min-width:0"><option value="">（不使用脚本 · 内置图表）</option></select></div>
+            <div id="script-bind-hint" class="sp-bind-hint muted">—</div>
+            <div class="row" style="gap:4px">
+              <button id="btn-script-edit" style="flex:1">编辑脚本</button>
+              <button id="btn-script-new" style="flex:1">新建空白</button>
+              <button id="btn-script-run-pane" style="flex:1">运行</button>
+            </div>
+            <div class="row"><label>状态</label><span id="sp-run-state" class="badge muted">就绪</span></div>
+            <div class="sp-output-head">
+              <button id="btn-sp-output-toggle" class="sp-fold" aria-expanded="false">▸ 运行输出</button>
+              <button id="sp-error-line" class="sp-err-line" hidden>跳到错误行</button>
+            </div>
+            <div id="sp-output" class="sp-output" hidden><pre id="sp-output-body" class="muted">暂无运行记录</pre></div>
+            <div class="row"><span id="script-status" class="muted">—</span></div>
+          </div>
+        </section>
       </div>
-    </div>
+    </aside>
   </div>
 
-  <input type="file" id="file-image" accept="image/*" style="display:none" />
+  <!-- 状态栏 -->
+  <footer class="statusbar">
+    <span class="status-health"><span class="status-dot"></span><span id="status-data">数据 —</span></span>
+    <span id="doc-status" class="muted">—</span>
+    <span class="status-group">
+      <button class="sb-btn" data-cmd="prev" title="上一页">◀</button>
+      <span class="page-info" id="page-info">— / —</span>
+      <button class="sb-btn" data-cmd="next" title="下一页">▶</button>
+    </span>
+    <span class="status-group">
+      <button class="sb-btn" id="btn-zoom-out" title="缩小（Ctrl+滚轮）">−</button>
+      <span class="zoom-label" id="zoom-label">100%</span>
+      <button class="sb-btn" id="btn-zoom-in" title="放大（Ctrl+滚轮）">+</button>
+      <button class="sb-btn" id="btn-zoom-fit" title="恢复适配窗口">适配</button>
+    </span>
+  </footer>
+</div>
 
-  <!-- P7 打印视图（仅打印时显示）与演示模式覆盖层 -->
-  <div id="print-root" aria-hidden="true"></div>
-  <div id="present-root" aria-hidden="true"></div>
+<input type="file" id="file-image" accept="image/*" style="display:none" />
 
-  <!-- P7a 可折叠 Python 脚本编辑器 -->
-  <aside id="script-drawer" class="script-drawer collapsed">
-    <button id="btn-script-toggle" class="script-drawer-handle" title="展开脚本编辑器">
-      <span class="script-drawer-label">脚本编辑器</span>
-      <span id="script-handle-icon">‹</span>
-    </button>
-    <div class="script-drawer-body">
-      <div class="sd-head">
-        <span class="sd-title" id="sd-title">脚本编辑器（未打开脚本）</span>
-        <span class="sd-actions">
-          <button id="btn-script-save" title="写入包内 scripts/（再点工具栏「保存」写进 .hb）">保存脚本</button>
-          <button id="btn-script-run" class="primary" title="保存并运行脚本，刷新当前页图表">运行并出图</button>
-        </span>
-      </div>
-      <div class="sd-editor">
-        <pre id="sd-lines" class="sd-lines" aria-hidden="true">1</pre>
-        <textarea id="sd-code" spellcheck="false" wrap="off" placeholder="在「脚本与模板」插入模板或新建空白脚本后，在此编辑 Python…"></textarea>
-      </div>
-      <div id="sd-status" class="sd-status muted">未打开脚本</div>
+<!-- P7 打印视图（仅打印时显示）与演示模式覆盖层 -->
+<div id="print-root" aria-hidden="true"></div>
+<div id="present-root" aria-hidden="true"></div>
+
+<!-- 设置对话框：外观 / 文档与导出路径 / 高级开发者字段 / 回归探针（主界面不露出路径与 ID） -->
+<div class="dialog-backdrop" id="settings-dialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-label="设置">
+    <div class="dialog-head">
+      <h2>设置</h2>
+      <button class="dialog-close" id="btn-settings-close" title="关闭">✕</button>
     </div>
-  </aside>
+    <h3>外观</h3>
+    <div class="row"><label>界面主题</label>
+      <select id="ui-theme-mode">
+        <option value="light">亮色</option>
+        <option value="dark">暗色</option>
+        <option value="system">跟随系统</option>
+      </select>
+    </div>
+    <h3>功能区</h3>
+    <div class="row"><label>顶部菜单</label>
+      <button id="btn-ribbon-custom" title="自定义选项卡与命令的显隐、排序">自定义功能区…</button>
+    </div>
+    <h3>文档</h3>
+    <div class="row"><label>文档标题</label><input type="text" id="doc-title" style="flex:1;min-width:0" placeholder="未命名文档" /></div>
+    <div class="row"><label>文档路径</label><input type="text" id="doc-path" style="flex:1;min-width:0" placeholder=".hb 文档路径（或点「示例」打开内置演示）" /></div>
+    <div class="row"><label>导出路径</label><input type="text" id="export-path" style="flex:1;min-width:0" placeholder="默认同目录同名 .pptx" /></div>
+    <div class="row"><label>画布</label>
+      <select id="doc-canvas"><option value="slide-16x9">16:9 幻灯片</option><option value="print-a4">A4 打印（暂不渲染）</option></select>
+    </div>
+    <h3>高级 · 数据</h3>
+    <div class="hint">原生文件对话框不可用时的回退字段。</div>
+    <div class="row"><label>CSV 路径</label><input type="text" id="ds-csv" style="flex:1;min-width:0" placeholder="打开文档后自动填入，或填 CSV 绝对路径" /></div>
+    <div class="row"><label>源 ID</label><input type="text" id="ds-source" style="flex:1;min-width:0" value="src1" /></div>
+    <div class="row"><label>资产</label><input type="text" id="ds-asset" style="flex:1;min-width:0" value="assets/chart1.svg" /></div>
+    <h3>高级 · 回归探针</h3>
+    <div class="row">UI→Rust <span id="ping-status" class="badge wait">…</span></div>
+    <div class="row">Rust→Python <span id="sidecar-status" class="badge wait">…</span></div>
+    <div class="row"><button id="rerun">重新检测</button></div>
+    <pre id="probe-detail"></pre>
+  </div>
+</div>
 
-  <script type="module" src="app.js"></script>
+<!-- U2+ 自定义功能区对话框（选项卡/分组/命令的显隐与排序） -->
+<div class="dialog-backdrop" id="ribbon-dialog" hidden>
+  <div class="dialog dialog-wide" role="dialog" aria-modal="true" aria-label="自定义功能区">
+    <div class="dialog-head">
+      <h2>自定义功能区</h2>
+      <button class="dialog-close" id="btn-ribbon-close" title="关闭">✕</button>
+    </div>
+    <div class="hint">勾选控制显隐，↑ / ↓ 调整顺序；改动立即生效并写入界面状态（不写进 .hb 文档）。</div>
+    <div class="rc-grid" id="rc-body"></div>
+    <div class="rc-foot">
+      <span class="hint" id="rc-hint"></span>
+      <button id="btn-ribbon-reset">恢复默认</button>
+      <button id="btn-ribbon-done" class="primary">完成</button>
+    </div>
+  </div>
+</div>
+
+<!-- U2 画布右键菜单 + 选中文本块迷你工具栏 -->
+<div class="ctx-menu" id="ctx-menu" role="menu" hidden></div>
+<div class="mini-toolbar" id="mini-toolbar" hidden role="toolbar" aria-label="文本快捷工具">
+  <select id="mini-style" title="样式">
+    <option value="h1">标题</option><option value="h2">副标题</option><option value="body">正文</option><option value="note">说明</option>
+  </select>
+  <button id="mini-bold" title="加粗（Ctrl+B）"><b>B</b></button>
+  <button id="mini-align-left" title="左对齐">⇤</button>
+  <button id="mini-align-center" title="居中">↔</button>
+  <button id="mini-align-right" title="右对齐">⇥</button>
+  <select id="mini-color" title="文字颜色">
+    <option value="">墨色</option><option value="primary">活字朱</option><option value="info">靛蓝</option>
+    <option value="success">翠绿</option><option value="warning">琥珀</option><option value="danger">绯红</option>
+    <option value="purple">绛紫</option><option value="gray">灰</option>
+  </select>
+  <button id="mini-copy" title="复制（Ctrl+C）">复制</button>
+  <button id="mini-delete" title="删除">删除</button>
+</div>
+
+<!-- U3 添加数据源向导 -->
+<div class="dialog-backdrop" id="source-dialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-label="添加数据源">
+    <div class="dialog-head">
+      <h2>添加数据源</h2>
+      <button class="dialog-close" id="btn-source-close" title="关闭">✕</button>
+    </div>
+    <div class="row"><label>CSV 文件</label>
+      <span id="src-file-pill" class="file-pill" style="flex:1;min-width:0">未选择</span>
+      <button id="btn-src-pick">选择 CSV…</button>
+    </div>
+    <div class="row"><label>编码</label>
+      <select id="src-encoding" style="flex:1;min-width:0">
+        <option value="utf-8-sig">UTF-8（自动去 BOM）</option>
+        <option value="gbk">GBK / GB18030</option>
+      </select>
+    </div>
+    <div class="row"><label>源名称</label><input type="text" id="src-name" style="flex:1;min-width:0" placeholder="默认取文件名" /></div>
+    <div class="row"><label class="chk"><input type="checkbox" id="src-watch" checked /> 监听外部 CSV 变化自动刷新</label></div>
+    <div class="row"><button id="btn-src-preview">解析预览</button><span id="src-preview-status" class="muted">选择文件后点「解析预览」</span></div>
+    <div id="src-preview-table" class="source-preview"></div>
+    <div class="rc-foot">
+      <span class="hint" id="src-hint"></span>
+      <button id="btn-src-cancel">取消</button>
+      <button id="btn-src-confirm" class="primary" disabled>导入为数据源</button>
+    </div>
+  </div>
+</div>
+
+<!-- U5 导出中心：格式 / 页范围 / 选项 / 进度 / 取消 / 结果 -->
+<div class="dialog-backdrop" id="export-dialog" hidden>
+  <div class="dialog dialog-export" role="dialog" aria-modal="true" aria-label="导出中心">
+    <div class="dialog-head">
+      <h2>导出中心</h2>
+      <button class="dialog-close" id="btn-export-close" title="关闭">✕</button>
+    </div>
+    <div class="ex-grid">
+      <div class="ex-formats" id="ex-formats">
+        <button class="ex-fmt active" data-fmt="pptx"><b>PowerPoint</b><small>可编辑 .pptx</small></button>
+        <button class="ex-fmt" data-fmt="pdf"><b>PDF</b><small>矢量打印</small></button>
+        <button class="ex-fmt" data-fmt="png"><b>PNG 图片</b><small>逐页栅格</small></button>
+      </div>
+      <div class="ex-opts">
+        <h4>页范围</h4>
+        <div class="row"><label><input type="radio" name="ex-range" value="all" checked /> 全部</label>
+          <label><input type="radio" name="ex-range" value="current" /> 当前页</label>
+          <label><input type="radio" name="ex-range" value="custom" /> 自定义</label></div>
+        <div class="row" id="ex-custom-row" hidden><label>页码</label><input type="text" id="ex-range-text" style="flex:1;min-width:0" placeholder="如 1-3,5" /></div>
+        <div id="ex-pptx-opts">
+          <h4>PowerPoint 选项</h4>
+          <div class="row"><label><input type="checkbox" id="ex-notes" checked /> 包含演讲者备注</label></div>
+          <div class="hint">文字与表格为原生可编辑，图表/图片内嵌；背景与字体取文档主题。</div>
+        </div>
+        <div id="ex-pdf-opts" hidden>
+          <h4>PDF 选项</h4>
+          <div class="hint">将由系统打印对话框另存为 PDF，文字与图表保持矢量；不含演讲者备注。</div>
+        </div>
+        <div id="ex-png-opts" hidden>
+          <h4>PNG 选项</h4>
+          <div class="row"><label>分辨率</label><select id="ex-png-scale" style="flex:1;min-width:0">
+            <option value="1">1× · 1920×1080</option><option value="2">2× · 3840×2160</option>
+          </select></div>
+          <div class="hint">输出到所选文件夹，文件名 文档名_p01.png…；不含演讲者备注。</div>
+        </div>
+        <h4>保存位置</h4>
+        <div class="row"><input type="text" id="ex-path" style="flex:1;min-width:0" placeholder="默认文档同目录同名" />
+          <button id="btn-ex-pick">选择…</button></div>
+      </div>
+    </div>
+    <div class="ex-progress-wrap">
+      <div class="ex-progress-bar"><div class="ex-progress-fill" id="ex-progress-fill"></div></div>
+      <div class="ex-progress-text"><span id="ex-status">就绪</span><span id="ex-progress-pct">0%</span></div>
+    </div>
+    <div class="rc-foot">
+      <span class="hint" id="ex-hint">按页处理，可随时取消；取消不会留下半成品文件。</span>
+      <button id="btn-ex-cancel" disabled>取消导出</button>
+      <button id="btn-ex-start" class="primary">开始导出</button>
+    </div>
+  </div>
+</div>
+<div class="ex-toast" id="ex-toast" hidden><span id="ex-toast-text"></span><button id="btn-ex-reveal" hidden>打开文件夹</button><button id="btn-ex-toast-close" title="关闭">✕</button></div>
+
+<!-- P7a 可折叠 Python 脚本编辑器 -->
+<aside id="script-drawer" class="script-drawer collapsed">
+  <button id="btn-script-toggle" class="script-drawer-handle" title="展开脚本编辑器">
+    <span class="script-drawer-label">脚本编辑器</span>
+    <span id="script-handle-icon">‹</span>
+  </button>
+  <div class="script-drawer-body">
+    <div class="sd-head">
+      <span class="sd-title" id="sd-title">脚本编辑器（未打开脚本）</span>
+      <span class="sd-actions">
+        <button id="btn-script-save" title="写入包内 scripts/（再点顶栏「保存」写进 .hb）">保存脚本</button>
+        <button id="btn-script-run" class="primary" title="保存并运行脚本，刷新当前页图表">运行并出图</button>
+      </span>
+    </div>
+    <div class="sd-editor">
+      <pre id="sd-lines" class="sd-lines" aria-hidden="true">1</pre>
+      <div class="sd-code-wrap">
+        <pre id="sd-hl" class="sd-hl" aria-hidden="true"></pre>
+        <textarea id="sd-code" spellcheck="false" wrap="off" placeholder="在「脚本」窗格插入模板或新建空白脚本后，在此编辑 Python…"></textarea>
+      </div>
+    </div>
+    <div id="sd-status" class="sd-status muted">未打开脚本</div>
+  </div>
+</aside>
+
+<script type="module" src="shell.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>

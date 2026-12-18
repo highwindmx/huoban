@@ -35,11 +35,11 @@ def main() -> int:
     assert resp.get("ok") is True, f"[FAIL] ok != true: {resp}"
     assert resp.get("id") == 1, f"[FAIL] id 不匹配: {resp}"
     result = resp.get("result", {})
-    assert result.get("message") == "hello from sidecar", f"[FAIL] message: {result}"
+    assert result.get("hello") == "from sidecar", f"[FAIL] hello: {result}"
     assert result.get("who") == "check", f"[FAIL] who: {result}"
 
     print("[PASS] sidecar hello 握手往返正常")
-    print(f"  python = {result.get('python')}")
+    assert result.get("engine") == "huoban-sidecar-p3", f"[FAIL] engine: {result}"
     print(f"  engine = {result.get('engine')}")
     return 0
 

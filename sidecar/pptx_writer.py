@@ -23,6 +23,7 @@
 
 import base64
 import datetime
+import re
 import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -190,12 +191,158 @@ def _pic_xml(sid, blk, rid, name) -> str:
     )
 
 
+# ---------- U3 表格（a:tbl） ----------
+
+def _blend_color(value, default="FFFFFF") -> str:
+    """把 rgba(...)/#hex 转成 PPTX 可用的 6 位 RGB（透明混合到白底）。"""
+    s = str(value or "").strip()
+    if s.startswith("#"):
+        s = s[1:]
+    low = s.lower()
+    if low.startswith("rgb"):
+        try:
+            inner = s[s.find("(") + 1:s.rfind(")")]
+            parts = [float(x.strip()) for x in inner.split(",")]
+            r, g, b = parts[0], parts[1], parts[2]
+            a = parts[3] if len(parts) > 3 else 1.0
+            r = int(round(r * a + 255 * (1 - a)))
+            g = int(round(g * a + 255 * (1 - a)))
+            b = int(round(b * a + 255 * (1 - a)))
+            return f"{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
+        except Exception:
+            return default
+    if len(s) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in s):
+        return s.upper()
+    return default
+
+
+def _display_len(text) -> int:
+    s = str(text or "")
+    return sum(2 if ord(ch) > 0x2E80 else 1 for ch in s)
+
+
+def _table_font_px(density) -> int:
+    return {"compact": 18, "normal": 20, "loose": 23}.get(density or "normal", 20)
+
+
+def _tc_xml(cell, font_px, bold=False, fill="", grid_span=0, hmerge=False) -> str:
+    if hmerge:
+        return (
+            '<a:tc hMerge="1"><a:txBody><a:bodyPr/><a:lstStyle/>'
+            '<a:p><a:endParaRPr lang="zh-CN" dirty="0"/></a:p></a:txBody><a:tcPr/></a:tc>'
+        )
+    text = str(cell.get("text") or "")
+    tag = str(cell.get("tag") or "")
+    algn = "r" if cell.get("num") else "l"
+    runs = ""
+    if text != "":
+        runs += _run_xml({"text": text, "fontPx": font_px, "bold": bold,
+                          "color": cell.get("color") or "24292F", "font": cell.get("font")})
+    if tag:
+        runs += _run_xml({"text": f" {tag}", "fontPx": max(10, font_px - 4), "bold": True, "color": "57606A"})
+    body_inner = runs or '<a:endParaRPr lang="zh-CN" dirty="0"/>'
+    para = f'<a:p><a:pPr algn="{algn}"/>{body_inner}</a:p>'
+    attrs = ' marL="45720" marR="45720" marT="22860" marB="22860" anchor="ctr"'
+    if grid_span > 1:
+        attrs += f' gridSpan="{grid_span}"'
+    border = (
+        '<a:lnL w="6350"><a:solidFill><a:srgbClr val="D0D7DE"/></a:solidFill></a:lnL>'
+        '<a:lnR w="6350"><a:solidFill><a:srgbClr val="D0D7DE"/></a:solidFill></a:lnR>'
+        '<a:lnT w="6350"><a:solidFill><a:srgbClr val="D0D7DE"/></a:solidFill></a:lnT>'
+        '<a:lnB w="6350"><a:solidFill><a:srgbClr val="D0D7DE"/></a:solidFill></a:lnB>'
+    )
+    fill_xml = f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>' if fill else '<a:noFill/>'
+    return (
+        f'<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>{para}</a:txBody>'
+        f'<a:tcPr{attrs}>{border}{fill_xml}</a:tcPr></a:tc>'
+    )
+
+
+def _table_xml(sid, blk, name):
+    """把导出模型中的 table 块写成可编辑的 PPTX 表格（a:tbl）。"""
+    cols = blk.get("columns") or []
+    rows = blk.get("rows") or []
+    if not cols:
+        return ""
+    x, y, cx, cy = _rect_emu(blk.get("rect"))
+    density = blk.get("density") or "normal"
+    font_px = _table_font_px(density)
+    show_header = blk.get("showHeader", True) is not False
+    zebra = blk.get("zebra", True) is not False
+    truncated = bool(blk.get("truncated"))
+    total_rows = int(blk.get("totalRows") or len(rows))
+    nrows = len(rows) + (1 if show_header else 0) + (1 if truncated else 0)
+    if nrows <= 0:
+        return ""
+    # 列宽：按表头与内容的显示宽度估算（中文算 2 个单位）
+    weights = []
+    for ci, col in enumerate(cols):
+        w = max(_display_len(col.get("title") or col.get("key") or ""), 4)
+        for row in rows:
+            cell = row[ci] if ci < len(row) else {}
+            w = max(w, min(36, _display_len(cell.get("text") or "") + _display_len(cell.get("tag") or "") + 1))
+        weights.append(w)
+    total_w = sum(weights) or 1
+    grid = []
+    acc = 0
+    for i, w in enumerate(weights):
+        if i == len(weights) - 1:
+            cw = max(1, cx - acc)
+        else:
+            cw = max(1, int(cx * w / total_w))
+            acc += cw
+        grid.append(f'<a:gridCol w="{cw}"/>')
+
+    row_h = max(1, cy // nrows)
+
+    def tr_xml(cells_xml) -> str:
+        return f'<a:tr h="{row_h}">{"".join(cells_xml)}</a:tr>'
+
+    trs = []
+    if show_header:
+        cells = [
+            _tc_xml({"text": col.get("title") or col.get("key") or "", "num": False}, font_px, bold=True, fill="F3F4F6")
+            for col in cols
+        ]
+        trs.append(tr_xml(cells))
+    for ri, row in enumerate(rows):
+        cells = []
+        for ci, col in enumerate(cols):
+            cell = row[ci] if ci < len(row) else {}
+            fill = _blend_color(cell.get("fill"), "") if cell.get("fill") else ""
+            if not fill and zebra and ri % 2 == 1:
+                fill = "F8F9FA"
+            cells.append(_tc_xml(cell, font_px, fill=fill))
+        trs.append(tr_xml(cells))
+    if truncated:
+        foot = {"text": f"共 {total_rows} 行，仅展示前 {len(rows)} 行", "num": False}
+        cells = [_tc_xml(foot, max(12, font_px - 4), fill="F8F9FA", grid_span=len(cols))]
+        for _ in range(len(cols) - 1):
+            cells.append(_tc_xml({}, font_px, hmerge=True))
+        trs.append(tr_xml(cells))
+
+    first_row = ' firstRow="1"' if show_header else ""
+    band = ' bandRow="1"' if zebra else ""
+    tbl_pr = f'<a:tblPr{first_row}{band}><a:tableStyleId>{{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}}</a:tableStyleId></a:tblPr>'
+    return (
+        f'<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="{sid}" name="{_attr(name)}"/>'
+        f'<p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>'
+        f'<p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></p:xfrm>'
+        f'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table">'
+        f'<a:tbl>{tbl_pr}<a:tblGrid>{"".join(grid)}</a:tblGrid>{"".join(trs)}</a:tbl>'
+        f'</a:graphicData></a:graphic></p:graphicFrame>'
+    )
+
+
 # ---------- 幻灯片 ----------
 
-def _slide_xml(shapes_xml: str) -> str:
+def _slide_xml(shapes_xml: str, bg: str = "") -> str:
+    bg_xml = ""
+    if isinstance(bg, str) and re.fullmatch(r"[0-9A-Fa-f]{6}", bg.strip()):
+        bg_xml = f'<p:bg><p:bgPr><a:solidFill><a:srgbClr val="{bg.strip().upper()}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>'
     return (
         f'{XML_HEAD}<p:sld xmlns:a="{NS_A}" xmlns:r="{NS_R}" xmlns:p="{NS_P}">'
-        f'<p:cSld><p:spTree>{_EMPTY_GRP}{shapes_xml}</p:spTree></p:cSld>'
+        f'<p:cSld>{bg_xml}<p:spTree>{_EMPTY_GRP}{shapes_xml}</p:spTree></p:cSld>'
         f'<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>'
     )
 
@@ -378,6 +525,10 @@ def write_pptx(path, model: dict) -> dict:
                 shapes.append(_pic_xml(sid, blk, rid, f"Picture {sid - 1}"))
             elif kind == "rect":
                 shapes.append(_rect_shape_xml(sid, blk, f"Divider {sid - 1}"))
+            elif kind == "table":
+                tbl_xml = _table_xml(sid, blk, f"Table {sid - 1}")
+                if tbl_xml:
+                    shapes.append(tbl_xml)
             else:
                 shapes.append(_text_shape_xml(sid, blk, f"TextBox {sid - 1}"))
             sid += 1
@@ -397,7 +548,7 @@ def write_pptx(path, model: dict) -> dict:
             ]
             notes_parts.append((n_idx, _notes_slide_xml(notes), _rels_xml(notes_rels)))
 
-        slide_parts.append((si, _slide_xml("".join(shapes)), _rels_xml(rels)))
+        slide_parts.append((si, _slide_xml("".join(shapes), slide.get("background") or ""), _rels_xml(rels)))
 
     has_notes = bool(notes_parts)
 

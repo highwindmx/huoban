@@ -1,0 +1,127 @@
+/* 活板设计令牌 V3（docs/活板-技术设计-V3.md §12.2/§12.4）
+ * U1 起步：先把亮色/暗色 token、间距、圆角、阴影、动效落成独立样式表，
+ * 后续外壳组件（标题栏 / 简化功能区 / 状态栏 / 任务窗格）统一切换到 var(--*)。
+ * 文档主题（layout.json theme）与这里的编辑器 UI 主题互相独立。 */
+
+:root {
+  /* ---- 品牌与语义（编辑器亮色 · 纸白）---- */
+  --brand: #B4372A;
+  --brand-hover: #9C2E22;
+  --brand-pressed: #84261C;
+  --brand-soft: #FBEDEA;
+  --accent-info: #2F5DA8;
+
+  --text: #1F2328;
+  --text-secondary: #57606A;
+  --text-muted: #8A929C;
+
+  --border: #D5D9DF;
+  --border-subtle: #E7E9ED;
+
+  --surface: #FFFFFF;
+  --surface-2: #F6F7F9;
+  --surface-3: #EEF0F3;
+  --canvas-surround: #ECEBE7;
+
+  --success: #1A7F37;
+  --warning: #9A6700;
+  --danger: #CF222E;
+  --overlay-scrim: rgba(15, 17, 20, .36);
+
+  /* ---- 数据 / 标注色板（墨纸）---- */
+  --series-1: #B4372A;
+  --series-2: #2F5DA8;
+  --series-3: #2E7D5B;
+  --series-4: #B7791F;
+  --series-5: #6B4C9A;
+  --series-6: #5B6B7F;
+
+  /* ---- 间距 / 圆角 / 阴影 / 动效 ---- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-pill: 999px;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .08);
+  --shadow-2: 0 8px 24px rgba(0, 0, 0, .14);
+  --shadow-3: 0 12px 40px rgba(0, 0, 0, .22);
+  --shadow-stage: 0 4px 24px rgba(0, 0, 0, .14);
+
+  --dur-fast: 120ms;
+  --dur-panel: 180ms;
+  --dur-dialog: 240ms;
+  --ease-panel: cubic-bezier(.2, 0, 0, 1);
+
+  /* ---- 字体 ---- */
+  --font-ui: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", Consolas, "Courier New", monospace;
+
+  /* ---- 外壳尺寸（V3 §2.1）---- */
+  --h-titlebar: 40px;
+  --h-tabs: 32px;
+  --h-ribbon: 64px;
+  --w-left: 208px;
+  --w-pane-icons: 44px;
+  --w-pane: 300px;
+  --h-notes: 96px;
+  --h-statusbar: 28px;
+
+  --z-stage: 1;
+  --z-selection: 5;
+  --z-annotation: 10;
+  --z-popover: 40;
+  --z-dialog: 50;
+  --z-command: 60;
+  --z-toast: 70;
+  --z-present: 80;
+  --z-banner: 90;
+}
+
+/* 编辑器暗色（墨夜）：仅换外壳 token，不改画布内容 */
+[data-ui-theme="dark"] {
+  --brand: #E06855;
+  --brand-hover: #EB7C69;
+  --brand-pressed: #C85542;
+  --brand-soft: rgba(224, 104, 85, .16);
+  --accent-info: #6E9BE0;
+
+  --text: #E7E9ED;
+  --text-secondary: #A5ADB8;
+  --text-muted: #7C8591;
+
+  --border: #3A3F47;
+  --border-subtle: #2E3238;
+
+  --surface: #1B1D21;
+  --surface-2: #23262B;
+  --surface-3: #2C3036;
+  --canvas-surround: #141518;
+
+  --overlay-scrim: rgba(0, 0, 0, .5);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-panel: 0ms;
+    --dur-dialog: 0ms;
+  }
+}
+
+/* 键盘焦点环（仅 :focus-visible） */
+.hb-focusable:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+}

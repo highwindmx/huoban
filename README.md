@@ -2,20 +2,26 @@
 
 活板是一款数据看板文档格式（`.hb`）与解析展示软件。内容由统一内容块构成，外部数据表驱动自动刷新，标注以公式叠加，输出绑定单一画布（新建时选 16:9 幻灯片或 A4 打印）。
 
-> 当前进度：**v0.0.1（P8 打包）**。在 P7 导出/演示与 P7a 模板库/脚本编辑器基础上，打包了 **Python 3.13 嵌入式运行时 + 应用图标 + NSIS 安装器**：安装后无需本机 Python 即可运行，工具栏「示例」可一键打开内置销售数据演示文档。详细设计见 [docs/活板-技术设计-V2.md](docs/活板-技术设计-V2.md)。
+> 当前进度：**v0.0.2（P0–P8 + U1–U5）**。U5 已落：**脚本任务窗格**（包内脚本文件列表与绑定数提示、Python 语法高亮、运行状态徽标与可折叠运行输出、从 Traceback 解析错误行一键定位、窗格内直接运行）；**导出中心**（`Ctrl+Shift+E` 或文件 → 导出中心，PPTX/PDF/PNG 统一入口，全部/当前页/自定义 `1-3,5` 页范围，PPTX 备注开关、PNG 1×/2× 分辨率，按页进度、取消不留半成品、结果 Toast 与「打开文件夹」）；**演示增强**（F5 从头 / Shift+F5 当前页、HUD 计时暂停重置、B 黑屏 / W 白屏 / G 跳页、备注字号 A-/A+ 记忆、双屏演讲者窗口展示当前页/下一页/计时/时钟/备注与翻页控制，创建失败自动回退单屏 HUD）。U4 已落：**模板中心**（欢迎页 4 套内置模板卡片 + 空白 16:9 + A4 禁用卡，模板自带冻结数据与预渲染 SVG，点击即实例化内存新文档；`examples/templates/*.hb` 随安装包分发）；**3 套文档主题**（墨纸 / 简报蓝 / 朱砂，设计选项卡切换主题、画布背景与 12 列网格，画布与 PPTX/PDF 导出同步变化，块显式颜色优先）；**空页占位与首次引导**（0 块页四按钮插入、3 步引导可跳过/重播）。同步修复左栏缩略图 Pointer Events 拖拽重排与左栏右键菜单、功能区自定义父分组与子命令联动。U3 已落：**WPS 风格顶栏**（标题栏改多文件文档标签，文件菜单/保存/撤销/重做并入功能区选项卡同一行 `.quick-row` 省一行；每标签独立文档/路径/撤销栈/脏标记/关闭确认/双击重命名，新建标签为纯前端内存文档，全关回到欢迎页）；**上下文属性窗格**（单选显示类型徽标与 x/y/w/h 百分比、锁定、各块类型专属选项；多选提示）；**数据工作台**（源卡片状态灯/名称/行列/路径或固化快照/sha256、预览前 50 行 + 字段胶囊、刷新/重新定位/固化快照/监听开关；添加数据源向导：选文件→推断或选编码→预览→命名导入）；**`table` 块三源**（内置源表 + 列选择/排序/行数上限/表头/斑马/密度/标题，脚本表格 `table` JSON 快照，静态内联表格；脚本四模板 `table_summary/pivot/derived/blank.py`，失败保留上次快照并提示错误条）；**标注规则管理器**（目标图表/表格、模板下拉 peak/above_avg/below/between/cell_high/cell_label、启用开关停用即跳过求值）；**`cell` 标注**对表格逐格求值并渲染高亮底色/▲ 标签/文字角标；PPTX 导出支持表格（`a:tbl` 原生表格、cell 高亮底色混合与标签、表头底纹/斑马行/密度字号、截断表尾合并 + 表格标题文本框）。U2 已落：撤销/重做（文档级命令栈，保存点自动识别）、多选与 8 向手柄缩放、吸附参考线、对齐/分布/等宽等高、层级与锁定、块级剪贴板（复制/剪切/粘贴/快速复制）、右键菜单与文本迷你工具栏、块级文本格式（h1/h2/body/note/加粗/对齐/主题色）、方向键微调、IME 保护就地编辑、真实页面缩略图与拖拽重排、大纲联动；顶部功能区可在设置 → 外观 → 「自定义功能区…」自定义选项卡/分组/命令的显隐与排序并落盘 `app_state.json`。U1 已落：顶栏/文件菜单/简化功能区（7 选项卡）/左侧导航分段/右侧图标栏 + 四个任务窗格/状态栏/设置对话框；欢迎页（最近 8 个文档、文件已移动置灰）、原生文件对话框（打开/另存为/选 CSV/导出，`tauri-plugin-dialog`，不可用时回退设置-高级路径框）、界面亮/暗/跟随系统主题、`app_state.json` / `recent.json` 持久化（应用配置目录，不写进 .hb）、状态栏数据健康徽标、CSV 路径/源 ID/资产与探针收进设置；保留全部旧功能入口。agent 执行规格见 [docs/活板-技术设计-V4.1.md](docs/活板-技术设计-V4.1.md)（精简版），完整设计见 [docs/活板-技术设计-V4.md](docs/活板-技术设计-V4.md)（V3 为 UI 基线，V1/V2 为数据模型与格式基线）。
 
 ## 功能特性
 
 - 双画布：16:9 幻灯片（MVP 已实现画布渲染）/ 类 A4 打印（后续）
 - 16:9 画布：1920×1080 逻辑基准 + scale 自适应 + 多页翻页 + 整体缩放（工具栏 ± / 适配 / Ctrl+滚轮）
-- 三栏布局：左侧幻灯片缩略图/大纲（新增/切换/删除）· 中间画布 + 演讲者备注 · 右侧文档信息
-- WYSIWYG：拖拽定位（归一化坐标持久化，可拖出画布边界）· 右下角手柄缩放块 · 双击文本就地编辑
+- 三栏布局：左侧幻灯片缩略图/大纲（新增/切换/删除，真实页面缩略图可拖拽重排）· 中间画布 + 演讲者备注 · 右侧文档信息
+- WYSIWYG：拖拽定位（归一化坐标持久化，可拖出画布边界）· 选中块 8 向手柄缩放（Shift 锁比例）· 双击文本就地编辑（IME 组合保护）· 多选（Shift+单击/空白框选/Ctrl+A/Tab 循环/Esc 逐级取消）· 吸附参考线（画布四边中线与其他块边线，Alt 临时关闭）· 撤销/重做（最多 100 步，拖拽/方向键连按自动合并）· 对齐/分布/等宽等高/层级/锁定 · 右键菜单 · 块级文本格式（样式/加粗/对齐/主题色，含迷你工具栏）
+- 功能区自定义：设置 → 外观 → 「自定义功能区…」可调整 7 个选项卡的顺序与显隐、各分组显隐、组内命令的顺序与显隐；父分组三态（全显/半选/全隐），取消父选项同步隐藏其全部子命令，全部子命令取消则整组自动隐藏；至少保留 1 个可见选项卡，持久化到 `app_state.json`，恢复默认一键还原（不写进 .hb 文档）
+- 左栏页面操作（U2 修补）：缩略图 Pointer Events 拖拽重排（带落位指示线，绕开 WebView2 原生拖放失效）+ 左栏右键菜单（转到/上下插入页/复制页/上移下移/删除页，空白区新建页与打开示例）
+- 模板中心与文档主题（U4）：欢迎页 4 套内置模板（销售周报/季度复盘/项目进展/数据速览，冻结快照可随时重新定位 CSV）+ 3 套文档主题（墨纸/简报蓝/朱砂）+ 画布背景与 12 列网格；主题同步画布与 PPTX/PDF 导出；空页占位与 3 步首次引导
+- 脚本任务窗格（U5）：包内脚本文件列表（绑定块数 / 未保存标记 / 单脚本移除）、Python 语法着色、运行状态徽标、可折叠运行输出、报错 Traceback 行号解析与一键定位、窗格内「运行」与 `Ctrl+Enter`
+- 导出中心（U5）：PPTX / PDF / PNG 统一对话框，全部 / 当前页 / 自定义页码（`1-3,5`），PPTX 备注开关、PNG 1× / 2×，按页确定进度与取消（取消不写文件），完成后 Toast 与「打开文件夹」
+- 演示 HUD 与演讲者视图（U5）：F5 从头 / Shift+F5 当前页，左上 HUD（页码/计时暂停重置/提示，3 秒无操作淡出）、`N` 备注（A-/A+ 记忆）、`B` 黑屏 / `W` 白屏、`G` 输入页码跳转；多屏时「演讲者视图」在副屏开独立窗口（当前页/下一页/计时/时钟/备注/翻页控制），单屏或创建失败回退单屏 HUD
 - 版式件（P6）：页眉（可选右侧页码）、页脚、图题（图/表前缀 + 页内自动编号）、参考文献（每行一条自动 `[1]` 编号）；文字支持 `{page}` `{total}` `{title}` 占位符，展示时编译、编辑时显示原文、保存仍是原文——翻页/改标题/加页自动跟随；属 `layout` 层，数据刷新不影响；版式默认值存 `layout.json`；一键把本页页眉页脚应用到所有页
-- 导出（P7）：**PPTX**——文字为原生可编辑文本框、分隔线为形状、图表/图片栅格化为 PNG 内嵌，演讲者备注写入备注页，纯标准库手写 OOXML（不引 python-pptx）；**PDF**——走独立打印视图 `window.print()`，矢量文字与图表、页尺寸 13.333in × 7.5in（在打印对话框选「另存为 PDF」）
-- 演示模式（P7）：全屏播放当前文档，等比适配、方向键/空格/PageUp/PageDown/Home/End 翻页、`N` 切换演讲者备注、点击左 1/3 上一页右 2/3 下一页、`Esc`/`Q` 退出；复用画布块的渲染与标注层
+- 导出（P7/U3/U5）：**PPTX**——文字为原生可编辑文本框、分隔线为形状、图表/图片栅格化为 PNG 内嵌、**表格为原生 `a:tbl`（表头底纹/斑马行/密度字号/数值右对齐、cell 高亮底色与标签、截断表尾合并、表格标题文本框）**，演讲者备注写入备注页，纯标准库手写 OOXML（不引 python-pptx）；**PDF**——走独立打印视图 `window.print()`，矢量文字与图表、页尺寸 13.333in × 7.5in（在打印对话框选「另存为 PDF」）；**PNG**——SVG foreignObject 栅格化逐页输出 `文档名_p01.png`（1×/2×）
+- 演示模式（P7/U5）：全屏播放当前文档，等比适配、方向键/空格/PageUp/PageDown/Home/End 翻页、`N` 切换演讲者备注、点击左 1/3 上一页右 2/3 下一页、`Esc`/`Q` 退出；HUD 计时/黑屏白屏/跳页与双屏演讲者视图；复用画布块的渲染与标注层
 - 备注栏折叠：画布下方备注栏可一键收起，只留标题行
 - 脚本与模板（P7a）：内置柱状/折线/散点/瀑布四套纯标准库 Python 模板；右侧「脚本与模板」卡插入模板或新建空白脚本，自动命名为 `scripts/<名>.py` 不冲突
-- 可折叠 Python 脚本编辑器：右侧抽屉（收起只露竖标签），行号 gutter 同步滚动、Tab 插 4 空格、Enter 自动缩进、`Ctrl+S` 保存、语法高亮按钮态；「运行并出图」保存脚本后立即走管线执行并刷新图表，脚本内通过 `HUOBAN_INPUT/OUTPUT/WIDTH/HEIGHT/TITLE/LABEL_COLUMN/VALUE_COLUMN` 取输入与环境
+- 可折叠 Python 脚本编辑器：右侧抽屉（收起只露竖标签），行号 gutter 同步滚动、Python 语法着色、Tab 插 4 空格、Enter 自动缩进、`Ctrl+S` 保存、`Ctrl+Enter` 运行；「运行并出图」保存脚本后立即走管线执行并刷新图表，脚本内通过 `HUOBAN_INPUT/OUTPUT/WIDTH/HEIGHT/TITLE/LABEL_COLUMN/VALUE_COLUMN` 取输入与环境
 - 数据管线同时提供「计算」下拉：默认内置图表（svg-native），选中脚本则改由该脚本产物出图，chart 块 `binding.script` 记住绑定
 - 图片导入：选中图片块点「导入图片」即可替换；未选中时自动复用当前页空占位块，随 .hb 落盘离线可看
 - 数据管线：CSV → ingest（schema/sha256）→ SVG 图（柱状/折线）→ data_view；单进程 pipeline，异步执行不卡 UI
@@ -23,14 +29,20 @@
 - 文件监听：notify 监听外部 CSV，400ms 防抖，sha256 相同不重复渲染
 - 所见即所得编辑 + 程序化内容插入并存
 - 图层模型：脚本数据层可刷新覆盖，用户标注层保留
-- 公式化标注：自研 DSL（无 eval，白名单函数 abs/min/max/round/clamp/pct/len/coalesce + 列聚合），规则对数据视图求值后以 marker / highlight / label 叠加到图表块；坏规则只标异常不中断其他规则
 - 数据缓存快照随包写入 `cache/<sourceId>.json`，离线打开也能重算标注
-- 默认脚本模板库（柱状/折线/散点/瀑布）+ 支持手写 Python（标准库 / matplotlib / plotly）
+- 默认脚本模板库（图表柱状/折线/散点/瀑布 + 表格 summary/pivot/derived/blank）+ 支持手写 Python（标准库 / matplotlib / plotly）
 - 每页演讲者备注（画布下方备注栏），页眉页脚、图题、参考文献为可拖动版式块
 - 文档格式为 zip 容器（`.hb`），可携带缓存快照供离线查看
+- 工作台外壳（U1）：欢迎页（最近文件 + 打开/新建/示例入口）、原生系统文件对话框（打开/保存/另存为/导出/选 CSV）、界面主题亮/暗/跟随系统（只换外壳，不动文档画布）、状态栏数据健康徽标（行数/规则异常）、界面状态与最近文档落盘到应用配置目录
+- WPS 风格顶栏 + 多文件标签（U3）：标题栏为多文档标签（脏标记/关闭/双击重命名/同路径去重），文件菜单/保存/撤销/重做并入功能区选项卡同一行 `.quick-row`（省去一行），每标签独立撤销栈与保存点；新建标签为内存草稿，全关回到欢迎页
+- 任务窗格数据工作台（U3）：数据源卡片（状态灯/行列/路径或固化快照/校验和）、预览前 50 行与字段类型、刷新/重新定位/固化快照/监听开关；添加数据源向导（选文件→编码→预览→命名导入）
+- 上下文属性窗格（U3）：单选显示块类型与位置尺寸、锁定与块专属选项（文本/图片/图表/表格/版式件），多选显示批量提示
+- 表格块三源（U3）：内置源表（列选择/排序/上限 10·20·50·200/表头/斑马/密度/标题，可刷新）、脚本表格（`table` JSON 快照，内置汇总/透视/派生/空白四模板，失败保留上次快照并提示）、静态内联表格（可在三源间切换）
+- 标注规则管理器（U3）：作用域含 `cell`（逐单元格高亮/标签/文字角标），模板下拉（峰值/高于均值/低于/区间/单元格阈值/单元格标签），规则启用开关（停用跳过求值），命中计数与坏规则定位
+- 块级公式化标注：自研 DSL（无 eval，白名单函数 abs/min/max/round/clamp/pct/len/coalesce + 列聚合），规则对数据视图求值后以 marker / highlight / label 叠加到图表与表格块；表格单元格类型不匹配自动跳过，坏规则只标异常不中断其他规则
 - Windows 下启动 Python sidecar 不弹出控制台窗口
 - 打包分发（P8）：Python 3.13 嵌入式运行时随安装包内嵌（约 20 MB 资源 + 应用本体），干净机器安装即用；NSIS 安装器（当前用户安装，无需管理员），应用图标为活字字盘；安装包内附示例 `demo.hb` + `data/sales.csv`，工具栏「示例」一键打开
-- 打包后的内置运行时只含 Python 标准库（四套图表模板与 PPTX 导出均为标准库实现）；如需 matplotlib/plotly 可先设环境变量 `HUOBAN_PYTHON` 指向本机 Python
+- 打包后的内置运行时只含 Python 标准库（八套模板与 PPTX 导出均为标准库实现）；如需 matplotlib/plotly 可先设环境变量 `HUOBAN_PYTHON` 指向本机 Python
 
 ## 系统要求
 
@@ -56,7 +68,7 @@ cd src-tauri
 npx @tauri-apps/cli@2 build
 ```
 
-产物在 `src-tauri/target/release/bundle/nsis/活板_0.0.1_x64-setup.exe`（另有未打包的可执行文件 `src-tauri/target/release/huoban.exe`）。安装后位于 `%LOCALAPPDATA%\活板\`，内含 `huoban.exe` 与 `resources/`（`python/`、`sidecar/`、`examples/`）。
+产物在 `src-tauri/target/release/bundle/nsis/活板_0.0.2_x64-setup.exe`（另有未打包的可执行文件 `src-tauri/target/release/huoban.exe`）。安装后位于 `%LOCALAPPDATA%\活板\`，内含 `huoban.exe` 与 `resources/`（`python/`、`sidecar/`、`examples/`）。
 `prepare_bundle.py` 会下载 Python 3.13.14 嵌入式发行版到 `.cache/`（优先华为云镜像，失败回退官方），并暂存 `sidecar/` 与 `examples/` 到 `src-tauri/resources/`（该目录与 `.cache/` 均在 `.gitignore` 中，不入仓库）。
 
 生成图标资产：
@@ -70,22 +82,37 @@ python tools/gen_icon.py
 | 操作 | 命令 / 入口 | 说明 |
 | --- | --- | --- |
 | 校验 Rust 骨架 | `cd src-tauri && cargo check` | 编译检查，不产出可执行文件 |
-| 校验前端语法 | `node --check ui/app.js` | 零构建，无需 npm install；`ui/export.js`、`present.js`、`script-editor.js`、`templates.js` 同 |
+| 校验前端语法 | `node --check ui/app.js` | 零构建，无需 npm install；`ui/export.js`、`present.js`、`script-editor.js`、`templates.js`、`shell.js`、`ribbon.js`、`history.js`、`arrange.js`、`editor.js`、`table-model.js`、`templates-hb.js`、`theme.js`、`render/annotation.js`、`render/blocks/table.js` 同 |
 | 校验 sidecar 握手 | `python tools/check_handshake.py` | 断言 Python 进程 JSON-RPC 往返 |
-| 往返一致性单测 | `cd src-tauri && cargo test` | 9 个测试：新建→保存→重开 / P2 拖拽改字 / P3 sidecar 管线 / P4 pipeline+校验和跳过 / P6 版式件落盘 / P7 导出 PPTX 往返 / P7a 脚本管线 / 拒绝坏格式 / 拒绝覆盖 |
+| 往返一致性单测 | `cd src-tauri && cargo test` | 15 个测试：新建→保存→重开 / P2 拖拽改字 / P3 sidecar 管线 / P4 pipeline+校验和跳过 / P6 版式件落盘 / P7 导出 PPTX 往返 / P7a 脚本管线 / V3 可选字段往返与旧包主题字符串兼容 / 拒绝坏格式 / 拒绝覆盖 / U1 应用状态落盘与损坏回退 / 最近文档超 8 条截断与 exists 标记 |
 | 标注 DSL 断言 | `node tools/test_dsl.mjs` | 36 项：算术/比较/布尔/聚合/白名单函数/非法表达式报错 |
 | 版式件断言 | `node tools/test_layout.mjs` | 21 项：占位符编译（{page}/{total}/{title}/边界）+ 图题页内编号（图/表独立、关闭编号不占号） |
 | 数据管线断言 | `python tools/check_pipeline.py` | CSV → ingest → data_view → render(bar/line)，10 项断言 |
-| 导出 PPTX 断言 | `python tools/check_export.py` | 16 项：生成 .hb 解包校验各 XML 部件良构、关系目标存在、中文/图题/文献/备注、字号与 16:9、媒体字节一致 |
-| 脚本模板断言 | `python tools/check_templates.py` | 16 项：逐个模板走 pipeline 出 SVG、标题与列选择生效、坏脚本报错带 traceback |
-| 无头渲染验证 | `python tools/headless_check.py` | Edge 无头验证居中/缩放/手柄/拖出画布/多页/备注/chart/图片导入/标注层/版式件/导出视图/演示模式/脚本编辑器，74 项断言 |
+| 导出 PPTX 断言 | `python tools/check_export.py` | 20 项：生成 .hb 解包校验各 XML 部件良构、关系目标存在、中文/图题/文献/备注、字号与 16:9、媒体字节一致；表格写入 `a:tbl` 与标题、表头/数值单元格/截断表尾合并、cell 高亮底色（rgba→RGB）与标签、表头底纹/斑马行/密度字号 |
+| 脚本模板断言 | `python tools/check_templates.py` | 32 项：8 套模板逐个走 pipeline 出 SVG / table JSON、标题与列选择生效、表格分组汇总/透视 `p_` 前缀/派生列/透传原数据、坏脚本报错带 traceback |
+| 无头渲染验证 | `python tools/headless_check.py` | Edge 无头验证居中/缩放/手柄/拖出画布/多页/备注/chart/图片导入/标注层/版式件/导出视图/演示模式/脚本编辑器 + U1 外壳（欢迎层/文件菜单/选项卡/任务窗格/导航分段/设置对话框/外观主题/最近文档/原生对话框模拟与回退/数据健康/CSV 胶囊）+ U2 画布编辑（8 手柄/多选/Ctrl+A/Esc/撤销重做/文本格式/剪贴板/对齐分布/层级/锁定/吸附参考线/手柄缩放/方向键微调/右键菜单/IME/Esc 取消编辑/缩略图/拖拽重排/大纲联动）+ 功能区自定义（显隐/排序/落盘/恢复默认）+ U3（WPS 顶栏几何与标题栏仅标签/多标签新建切换重命名去重关闭确认全关欢迎/数据工作台卡片预览字段/向导选文件预览导入/表格块三源与列排序/标注模板 cell 高亮标签与启用停用/脚本表格失败保留快照与恢复/表格导出模型含 fill+tag 与标题/源刷新固化监听）+ U4（模板卡片/首次引导/4 套模板实例化冻结数据与标注导出/主题画布 CSS 与 PPTX 同步/背景与网格/空页占位）+ 左栏拖拽与右键菜单 + 功能区父子联动 + U5（脚本文件列表/语法高亮/错误行定位/输出折叠、导出中心页范围/格式切换/PPTX 备注与 PNG 落盘/进度、演示 HUD 计时黑屏白屏跳页备注字号与双屏回退），180 项断言 |
 | 生成示例文档 | `python tools/make_demo.py` | 产出 `examples/demo.hb`（区域销售数据），供界面「打开」或工具栏「示例」验证 |
-| 准备打包资源 | `python tools/prepare_bundle.py` | 下载 Python 3.13.14 嵌入式运行时并暂存 sidecar 与示例到 `src-tauri/resources/` |
-| 打包安装包 | `cd src-tauri && npx @tauri-apps/cli@2 build` | 产出 `target/release/bundle/nsis/活板_0.0.1_x64-setup.exe` |
+| 生成内置模板 | `node tools/make_templates.mjs` | 从 `ui/templates-hb.js` 产出 `examples/templates/*.hb`（4 套），打包时复制到 `resources/templates/` |
+| 准备打包资源 | `python tools/prepare_bundle.py` | 下载 Python 3.13.14 嵌入式运行时并暂存 sidecar、示例与 4 套模板到 `src-tauri/resources/` |
+| 打包安装包 | `cd src-tauri && npx @tauri-apps/cli@2 build` | 产出 `target/release/bundle/nsis/活板_0.0.2_x64-setup.exe` |
 | 启动应用 | `cd src-tauri && cargo tauri dev` | 打开窗口，三栏布局（左幻灯片 / 中画布+备注 / 右信息） |
 | 打开示例 | 工具栏「示例」 | 自动定位内置 `demo.hb`（打包后在安装目录 `resources/examples/`）并打开；CSV 路径按文档目录自动填入 |
 | 文档操作 | 界面填路径 → 新建/打开/保存 | 保存为原子写 |
-| 画布编辑 | 拖动块改位置（可拖出画布）· 选中块右下角手柄缩放 · 双击文本改字 | 改后显示「未保存」，Ctrl+S 或「保存」写盘，重开验证往返 |
+| 画布编辑 | 拖动块改位置（可拖出画布）· 选中块 8 向手柄缩放（Shift 锁比例）· 双击文本改字 | 改后显示「未保存」，Ctrl+S 或「保存」写盘，重开验证往返 |
+| 多选与快捷键 | 单击单选 · Shift+单击加/减选 · 空白拖动框选（相交即选中）· Ctrl+A 全选 · Tab/Shift+Tab 循环 · Esc 逐级取消 · 方向键微调（Shift 10px，连按合并为 1 步撤销）· F2/Enter 编辑 · Delete/Backspace 删除（跳过锁定块） | 选中后显示主选框与 8 手柄，多选显示包围框 |
+| 撤销 / 重做 | Ctrl+Z / Ctrl+Y（或顶栏快捷行 ↶ ↷，悬停显示动作名） | 文档级、按标签独立，最多 100 步；另存为/打开/新建清空；回到保存点状态自动显示「已保存」；手动刷新入栈，CSV 自动刷新不入栈 |
+| 多文件标签 | 顶栏 ＋ 新建标签 · 点标签切换 · × 关闭 · 双击标签重命名 | 打开同路径文档激活既有标签；关闭脏标签弹确认；全部关闭回到欢迎页；新建标签为内存草稿，保存时选路径 |
+| 任务窗格 · 数据工作台 | 右侧「数据」→ 源卡片 / 预览 /「添加数据源」向导 | 源卡片可刷新（重读路径写缓存）、重新定位、固化快照（清外部路径随包离线）、切换监听；向导：选文件→预览（推断编码，可改 UTF-8-GBK）→命名导入 |
+| 任务窗格 · 属性 | 选中画布块 → 右侧「属性」 | 单选显示块类型徽标、x/y/w/h（百分比可输入精确调整）、锁定与块专属选项；多选显示批量提示 |
+| 表格块（三源） | 开始/插入 → 表格 · 或在属性窗格切换生产者 | 内置源表：选数据源/展示列/排序列与方向/行数上限（10·20·50·200）/表头/斑马/密度/标题，可刷新；脚本表格：选 `scripts/*.py` 或自动绑定 `table_blank.py`，输出 table JSON 快照，失败保留上次快照并提示错误条；静态：内联列行可切回源表 |
+| 标注规则管理器 | 右侧「标注」→ 选作用域（chart/table）/ 目标 / 模板下拉 | 模板：峰值、高于均值、低于均值、区间、单元格阈值（`value > 400`）、单元格标签（`col == "region"`）；规则条可启停（停用即跳过求值），显示命中数；表格 cell 作用域高亮底色/▲ 标签/文字角标，类型不匹配的单元格自动跳过 |
+| 对齐与排列 | 开始 → 排列组（左/水平居中/右/顶/垂直居中/底对齐、水平/垂直等距、统一宽/高、置顶/置底/上移/下移、锁定） | 多选相对选区包围框、单选相对画布；分布需 ≥3 块；等宽等高需 ≥2 块取最大值；锁定块不参与 |
+| 吸附参考线 | 拖动/缩放靠近画布中线或其他块边线时出现虚线参考线 | 阈值约 8 屏幕像素；按 Alt 临时关闭；视图 → 辅助组可开关吸附 |
+| 剪贴板与右键 | Ctrl+C / X / V / D（向右下偏移 2% 快速复制）· 右键块或空白处菜单 · 文本块单选出现迷你工具栏 | 块级剪贴板可跨页粘贴；页眉/页脚每页至多一个，冲突自动替换并提示；文本复制同时写入系统剪贴板；编辑态用原生复制粘贴 |
+| 文本格式 | 选中文本块 → 开始 → 文本组（样式 标题/副标题/正文/说明、加粗 Ctrl+B、左/中/右对齐、文字颜色）或迷你工具栏 | 块级格式存入块 content；颜色为主题色名或 #RRGGBB；导出 PPTX/PDF 同步映射 |
+| 幻灯片重排 | 拖动左侧缩略图到目标位置（或 Alt+↑/↓）；右键缩略图可插页/复制/上移/下移/删除 | Pointer Events 拖拽带落位指示线，以一步撤销记录，当前页保持跟踪 |
+| 模板与主题 | 欢迎页点模板卡片新建；设计选项卡选文档主题/背景/网格 | 模板自带冻结数据与预渲染图表，可在数据窗格重新定位 CSV；主题同步画布与 PPTX/PDF 导出；空页显示插入按钮，帮助页可重播引导 |
+| 功能区自定义 | 设置 → 外观 → 「自定义功能区…」 | 选项卡上移/下移/隐藏/显示；分组与组内命令隐藏/显示/上移/下移；父分组取消勾选则子命令全隐、全部子命令取消则整组自动隐藏；至少保留 1 个可见选项卡；落盘 `app_state.json`；「恢复默认」还原 |
 | 画布缩放 | 工具栏 − / + / 适配，或 Ctrl+滚轮 | 缩小时可看到并找回拖到画布外的块 |
 | 新建幻灯片 | 左侧「+ 新页」 | 追加页并跳转；左侧缩略图可切换/删除（×） |
 | 导入图片 | 新建图片块 → 选中 → 点「导入图片」选文件 | webview 直接读字节进包内 `assets/`，随 .hb 落盘（image 块从 extras 渲染） |
@@ -94,34 +121,53 @@ python tools/gen_icon.py
 | 公式化标注 | 右侧「标注规则」选目标图表块 → 填 when（如 `y == max(y)` / `y > 40`）→ 选 marker/highlight/label → 添加规则 | 打开 demo.hb 即见「峰值」箭头与高亮圈；点规则条可载入表单修改，× 删除；坏规则标红但不影响其他规则 |
 | 版式件 | 右侧「版式件」卡点「+ 页眉 / + 页脚 / + 图题 / + 参考文献」→ 画布上双击就地编辑 | 页眉/页脚每页至多一个；文字支持 `{page}` `{total}` `{title}`（编辑时显示原文，展示时编译）；图题选中后可选图/表前缀与自动编号（按页独立：图 1、图 2、表 1）；参考文献每行一条、Ctrl+Enter 或失焦提交；「默认页眉/页脚」写入 layout.json，供新增时作为默认值；「把本页页眉页脚应用到所有页」批量复制 |
 | 翻页 / 备注 | ◀▶ 或 ←→ 翻页 · 画布下方备注区编辑 · 点备注栏「收起」折叠 | 备注按页存 content.json，不出现在画布 |
+| 导出中心 | 工具栏「导出中心」或文件 → 导出中心（`Ctrl+Shift+E`） | 选 PPTX / PDF / PNG、页范围（全部/当前/自定义 `1-3,5`）、PPTX 备注开关、PNG 1×/2× 与输出位置；按页进度可取消（无半成品）；完成后 Toast +「打开文件夹」 |
 | 导出 PPTX | 工具栏「导出 PPTX」 | 路径默认与 .hb 同名的 .pptx（文档卡「导出」可改）；文字原生可编辑、图表/图片内嵌、备注进备注页；完成后状态栏给页数/图片数/大小 |
 | 导出 PDF | 工具栏「导出 PDF」 | 渲染全部页到打印视图并唤起打印对话框，选「另存为 PDF」；矢量文字与图表，不含备注 |
-| 演示模式 | 工具栏「演示」 | 全屏播放；←/→/↑/↓/空格/PageUp/PageDown/Home/End 翻页；点击左 1/3 上页、右 2/3 下页；`N` 切备注；`Esc`/`Q` 退出 |
-| 脚本模板 / 编辑器 | 右侧「脚本与模板」→ 选模板 →「插入模板」 | 抽屉从右侧滑出（收起时只露竖标签）；编辑后 `Ctrl+S` 保存或点「保存脚本」；点「运行并出图」保存并立刻按当前 CSV 重算；「新建脚本」得空白模板；「编辑所选脚本」定位到所选图表绑定的脚本 |
+| 演示模式 | 工具栏「演示」或 `F5` 从头 / `Shift+F5` 当前页；视图 →「演讲者视图」 | 全屏播放；←/→/↑/↓/空格/PageUp/PageDown/Home/End 翻页；点击左 1/3 上页、右 2/3 下页；`N` 切备注（A-/A+）；`B` 黑屏 / `W` 白屏、`G` 跳页；HUD 计时可暂停/重置；`Esc`/`Q` 退出；多屏时副屏开演讲者窗口，创建失败回退单屏 |
+| 脚本任务窗格 / 编辑器 | 右侧「脚本」→ 选模板插入或新建空白，点文件列表打开 | 文件列表显示绑定块数与未保存圆点、✕ 移除脚本；抽屉带语法高亮、`Ctrl+S` 保存、`Ctrl+Enter` 运行；运行状态/输出折叠显示，报错点「跳到错误行」直接定位；「运行」按当前 CSV 重算 |
+| 导出 PPTX 表格 | 文档含 `table` 块时照常「导出 PPTX」 | 输出原生表格（字号随密度 18/20/23px，表头加粗底色、斑马行、数值右对齐、边框）；cell 高亮底色按白底混合写入、标签并入单元格文字；超出行数上限时表尾合并行提示「共 N 行，仅展示前 M 行」；表格上方输出标题文本框 |
 
 ## 目录结构
 
 ```
 huoban/
-├── src-tauri/      # Rust 内核：命令、文档读写、文件监听(watcher.rs)、sidecar 管理
+├── src-tauri/      # Rust 内核：命令、文档读写、文件监听(watcher.rs)、sidecar 管理、appstate.rs（app_state/recent 落盘）
 ├── ui/             # 零构建前端（ESM + 全局 __TAURI__）
+│   ├── tokens.css  # V3/V4 设计令牌（亮/暗编辑器主题、间距/圆角/阴影/动效）
+│   ├── shell.css   # U1/U2/U4/U5 外壳样式（顶栏/功能区/导航/任务窗格/状态栏/对话框/右键菜单/迷你工具栏/缩略图/模板卡片/主题卡片/脚本窗格/导出中心/演示 HUD）
+│   ├── shell.js    # U1 外壳交互（文件菜单/选项卡/窗格切换/设置对话框/主题切换/最近文档渲染/data-cmd 委托）
+│   ├── ribbon.js   # U2+ 功能区自定义（选项卡/分组/命令显隐与排序，父分组三态联动，CSS order/display 图层，不重建 DOM）
+│   ├── history.js  # U2 文档级撤销/重做命令栈（快照式，最多 100 步，忽略 extras 比较签名）
+│   ├── arrange.js  # U2 对齐/分布/等宽等高/包围框纯函数
+│   ├── editor.js   # U2 画布编辑交互（选择/多选/框选/8 向手柄/拖拽/吸附参考线/就地编辑 IME 保护/右键与双击派发）
+│   ├── store.js    # U1 本地状态：app_state.json / recent.json（Rust 持久化，降级 localStorage）
+│   ├── dialogs.js  # U1 原生文件对话框封装（plugin:dialog|open|save，不可用返回 supported:false 供回退）
+│   ├── index.html  # 外壳 DOM + 画布/演示/打印/脚本抽屉/导出中心样式
+│   ├── app.js      # 主流程：多文件标签/属性窗格/数据工作台/表格与图表块/标注/保存/事件绑定
+│   ├── table-model.js # 表格数据统一模型：readDataView/getTableData（内置源表/脚本快照/静态表）/列选择/排序/截断/单元格格式化
 │   ├── dsl/        # 公式化标注 DSL（parser.js：tokenizer + Pratt parser + 求值，无 eval）
-│   ├── render/     # 渲染层：画布 scale/翻页/缩放 + blocks 注册表(text/image/chart/header/footer/caption/refs) + annotation.js 标注层
-│   ├── templates/  # P7a Python 图表模板（bar/line/scatter/waterfall，纯标准库写 SVG）
-│   ├── templates.js # 模板元数据、空白脚本、模板拉取缓存、脚本命名去重
-│   ├── export.js   # P7 导出：buildPptxModel（版面→模型）+ 栅格化 + PPTX/PDF 入口
-│   ├── present.js  # P7 演示模式（全屏、翻页、N 切备注、点击分区翻页）
-│   └── script-editor.js # P7a 可折叠脚本抽屉（行号、Tab/自动缩进、Ctrl+S、运行并出图）
+│   ├── render/     # 渲染层：画布 scale/翻页/缩放 + blocks 注册表(text/image/chart/table/header/footer/caption/refs) + annotation.js 标注层（cell 逐格容错）
+│   ├── templates/  # Python 模板（纯标准库）：图表 bar/line/scatter/waterfall + 表格 table_summary/table_pivot/table_derived/table_blank
+│   ├── templates.js # 计算脚本模板元数据、空白脚本、模板拉取缓存、脚本命名去重
+│   ├── templates-hb.js # U4 四套文档模板单一来源（冻结数据 + 预渲染 SVG + 标注 + 主题）
+│   ├── theme.js    # U4 三套文档主题预设、layout.theme 合并与 CSS --doc-* 变量
+│   ├── export.js   # P7/U5 导出：buildPptxModel（页范围/进度/取消）+ 栅格化 + PPTX/PDF 入口
+│   ├── export-center.js # U5 导出中心：格式/页范围解析/按页进度/取消/结果 Toast
+│   ├── export-png.js # U5 PNG 单页栅格化（SVG foreignObject → Canvas → base64）
+│   ├── present.js  # U5 演示模式（全屏、HUD 计时/黑屏/跳页、备注字号、双屏同步）
+│   ├── presenter.html # U5 副屏演讲者窗口（当前页/下一页/计时/时钟/备注/控制）
+│   └── script-editor.js # U5 脚本任务窗格 + 可折叠编辑器（文件列表/语法高亮/错误行定位/输出折叠）
 ├── sidecar/        # Python 运行时：JSON-RPC（hello/ingest/data_view/render/pipeline/export_pptx）+ pptx_writer.py 纯标准库 OOXML 生成
 ├── src-tauri/resources/ # 打包暂存（prepare_bundle.py 生成，gitignored）：嵌入式 Python + sidecar + 示例
-├── docs/           # 技术设计文档（V1/V2）
-├── tools/          # 开发/校验/打包脚本（图标、握手、DSL/版式件断言、管线断言、导出与模板断言、无头诊断、示例文档、prepare_bundle）
-└── examples/       # 演示文档 demo.hb + 示例数据 data/sales.csv
+├── docs/           # 技术设计文档（V1/V2/V3/V4 + V4.1 执行规格精简版）
+├── tools/          # 开发/校验/打包脚本（图标、握手、DSL/版式件断言、管线断言、导出与模板断言、无头诊断、示例与模板文档、prepare_bundle）
+└── examples/       # 演示文档 demo.hb + 示例数据 data/sales.csv + templates/*.hb（4 套内置模板）
 ```
 
 ## 技术栈
 
-Tauri 2 · Rust · notify · 零构建 HTML/ESM · Python 3.13（内嵌嵌入式运行时；标准库管线；PPTX 由标准库 zipfile 手写 OOXML，无需 pandas/matplotlib/python-pptx）· serde_json · matplotlib（可选，需外部 Python）
+Tauri 2（`tauri-plugin-dialog` 原生文件对话框）· Rust · notify · 零构建 HTML/ESM · Python 3.13（内嵌嵌入式运行时；标准库管线；PPTX 由标准库 zipfile 手写 OOXML，无需 pandas/matplotlib/python-pptx）· serde_json · matplotlib（可选，需外部 Python）
 
 ## 许可证
 

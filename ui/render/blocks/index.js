@@ -9,6 +9,7 @@ import * as header from './header.js';
 import * as footer from './footer.js';
 import * as caption from './caption.js';
 import * as refs from './refs.js';
+import * as table from './table.js';
 
 const registry = Object.create(null);
 
@@ -27,6 +28,7 @@ export function renderBlock(slideEl, block, ctx) {
   el.dataset.blockId = block.id;
   el.dataset.blockType = block.type;
   el.classList.add('hb-block');
+  if (block.locked === true) el.classList.add('locked');
   slideEl.appendChild(el);
   return el;
 }
@@ -58,3 +60,4 @@ register('header', header);
 register('footer', footer);
 register('caption', caption);
 register('refs', refs);
+register('table', table);

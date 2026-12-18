@@ -210,6 +210,7 @@ mod tests {
             layer: Layer::Layout,
             rect: Rect { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
             binding: None,
+            locked: false,
             content: json!({ "text": "年度营收概览", "style": "h1" }),
         });
         doc.extras.insert("assets/demo.svg".to_string(), b"<svg/>".to_vec());
@@ -240,6 +241,7 @@ mod tests {
             layer: crate::model::Layer::Layout,
             rect: Rect { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
             binding: None,
+            locked: false,
             content: json!({ "text": "原标题", "style": "h1" }),
         });
         // 拖拽后位置
@@ -255,6 +257,7 @@ mod tests {
             layer: crate::model::Layer::Layout,
             rect: Rect { x: 0.5, y: 0.4, w: 0.3, h: 0.3 },
             binding: None,
+            locked: false,
             content: json!({ "asset": "assets/photo.png" }),
         });
         // 备注
@@ -286,6 +289,7 @@ mod tests {
             layer: Layer::Layout,
             rect,
             binding: None,
+            locked: false,
             content,
         };
         doc.layout.header.text = "销售周报 · {title}".to_string();
@@ -329,6 +333,136 @@ mod tests {
         assert_eq!(loaded.layout.footer.text, "内部资料 · 第 {page} / {total} 页");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn zip_entry(path: &Path, name: &str) -> Vec<u8> {
+        let file = File::open(path).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut f = archive.by_name(name).unwrap();
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        buf
+    }
+
+    /// V3 §14 增量字段：theme 对象 / canvas / block.locked / manifest.capabilities / table 绑定往返一致。
+    #[test]
+    fn v3_optional_fields_roundtrip() {
+        let path = temp_path("v3fields");
+        let mut doc = Document::new(Canvas::Slide16x9, "V3 兼容");
+        doc.layout.theme = crate::model::ThemeCfg {
+            id: "ink-vermilion".to_string(),
+            title_font: Some("serif".to_string()),
+            body_font: Some("sans".to_string()),
+            palette: Some(crate::model::PaletteCfg {
+                primary: "#B4372A".to_string(),
+                text: "#1F2328".to_string(),
+                series: vec!["#B4372A".to_string(), "#2F5DA8".to_string()],
+            }),
+        };
+        doc.layout.canvas = crate::model::CanvasCfg {
+            background: "#FBF9F4".to_string(),
+            show_grid: true,
+            grid: Some(crate::model::GridCfg { cols: 12, gap: 0.02 }),
+        };
+        doc.manifest.capabilities = Some(vec!["theme-tokens".to_string(), "table-block".to_string()]);
+        doc.content.slides[0].blocks.push(Block {
+            id: "tbl1".to_string(),
+            block_type: "table".to_string(),
+            layer: Layer::Data,
+            rect: Rect { x: 0.08, y: 0.3, w: 0.84, h: 0.5 },
+            binding: Some(crate::model::BlockBinding {
+                source: "src1".to_string(),
+                script: String::new(),
+                output: String::new(),
+                refresh: String::new(),
+            }),
+            locked: true,
+            content: json!({ "source_id": "src1", "columns": ["region", "revenue"], "max_rows": 20 }),
+        });
+        save(&doc, &path).unwrap();
+
+        // 落盘 JSON 里应真实带出可选字段，而不是被静默丢弃
+        let layout_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_LAYOUT)).unwrap();
+        assert_eq!(layout_raw["theme"]["id"], "ink-vermilion");
+        assert_eq!(layout_raw["theme"]["palette"]["series"][1], "#2F5DA8");
+        assert_eq!(layout_raw["canvas"]["background"], "#FBF9F4");
+        assert_eq!(layout_raw["canvas"]["show_grid"], true);
+        let manifest_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_MANIFEST)).unwrap();
+        assert_eq!(manifest_raw["capabilities"][1], "table-block");
+        let content_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_CONTENT)).unwrap();
+        let blk = &content_raw["slides"][0]["blocks"][0];
+        assert_eq!(blk["locked"], true);
+        assert_eq!(blk["binding"], json!({ "source": "src1" }), "空的 script/output/refresh 不应写出");
+
+        let loaded = open(&path).unwrap();
+        assert_eq!(loaded, doc, "V3 可选字段应完整往返");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 旧文档兼容：layout.theme 是字符串、无 canvas / capabilities / locked 字段，仍可读取且不凭空写出新字段。
+    #[test]
+    fn legacy_layout_theme_string_preserved() {
+        let path = temp_path("v3legacy");
+        let mut doc = Document::new(Canvas::Slide16x9, "旧包兼容");
+        doc.layout.theme = crate::model::ThemeCfg {
+            id: "default".to_string(),
+            title_font: None,
+            body_font: None,
+            palette: None,
+        };
+        doc.layout.canvas = crate::model::CanvasCfg::default();
+        doc.content.slides[0].blocks.push(Block {
+            id: "b1".to_string(),
+            block_type: "text".to_string(),
+            layer: Layer::Layout,
+            rect: Rect { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
+            binding: None,
+            locked: false,
+            content: json!({ "text": "旧文档", "style": "h1" }),
+        });
+        save(&doc, &path).unwrap();
+
+        let layout_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_LAYOUT)).unwrap();
+        assert_eq!(layout_raw["theme"], json!("default"), "纯 id 主题仍写字符串，旧应用可读");
+        assert!(layout_raw.get("canvas").is_none(), "默认画布不写出");
+        let manifest_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_MANIFEST)).unwrap();
+        assert!(manifest_raw.get("capabilities").is_none());
+        let content_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_CONTENT)).unwrap();
+        assert!(content_raw["slides"][0]["blocks"][0].get("locked").is_none(), "未锁定不写出");
+
+        let loaded = open(&path).unwrap();
+        assert_eq!(loaded.layout.theme.id, "default");
+        assert_eq!(loaded.layout.theme.title_font, None);
+        assert!(loaded.layout.canvas.is_default());
+        assert_eq!(loaded.content.slides[0].blocks[0].locked, false);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 旧包完全缺 theme 字段（更早期/手写包）→ 缺省「墨纸」；手写 layout.theme 对象也能读。
+    #[test]
+    fn theme_deserializes_string_or_object() {
+        let plain: crate::model::ThemeCfg = serde_json::from_value(json!("default")).unwrap();
+        assert_eq!(plain.id, "default");
+        assert!(plain.is_plain_id());
+        let full: crate::model::ThemeCfg = serde_json::from_value(json!({
+            "id": "ink-vermilion",
+            "title_font": "serif",
+            "palette": { "primary": "#B4372A", "text": "#1F2328" }
+        }))
+        .unwrap();
+        assert_eq!(full.title_font.as_deref(), Some("serif"));
+        assert_eq!(full.palette.unwrap().primary, "#B4372A");
+        // 更早期包缺 theme 字段 → 缺省「墨纸」
+        let legacy_layout: LayoutCfg = serde_json::from_value(json!({
+            "font": {"family": "system-ui", "h1": 48, "body": 24},
+            "grid": {"cols": 12, "gap": 0.02},
+            "colors": {"primary": "#1F6FEB", "text": "#24292F"},
+            "header": {"text": "", "show_page": false},
+            "footer": {"text": ""}
+        }))
+        .unwrap();
+        assert_eq!(legacy_layout.theme.id, "paper-ink");
+        assert!(legacy_layout.canvas.is_default());
     }
 
     #[test]

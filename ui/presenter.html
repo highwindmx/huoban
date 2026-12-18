@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>活板 · 演讲者视图</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0B0E14; color: #E6EDF3; font: 13px "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; padding: 12px; gap: 10px; }
+  .pv-top { display: flex; gap: 12px; flex: 1; min-height: 0; }
+  .pv-box { flex: 1; min-width: 0; display: flex; flex-direction: column; border: 1px solid #30363D; border-radius: 8px; background: #11151C; overflow: hidden; }
+  .pv-next { flex: 0 0 34%; }
+  .pv-label { padding: 5px 10px; font-size: 11px; color: #8B949E; border-bottom: 1px solid #21262D; }
+  .pv-view { flex: 1; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  .pv-stage { position: relative; width: 1920px; height: 1080px; transform-origin: center center; background: #FFF; overflow: hidden; }
+  .pv-stage .hb-slide { position: relative; width: 100%; height: 100%; overflow: hidden; }
+  .pv-bar { display: flex; align-items: center; gap: 14px; padding: 8px 12px; border: 1px solid #30363D; border-radius: 8px; background: #11151C; font-variant-numeric: tabular-nums; }
+  .pv-bar b { font-size: 16px; color: #79C0FF; }
+  .pv-bar .pv-spacer { flex: 1; }
+  .pv-notes { flex: 1; min-height: 120px; display: flex; flex-direction: column; border: 1px solid #30363D; border-radius: 8px; background: #11151C; overflow: hidden; }
+  .pv-notes-head { display: flex; align-items: center; gap: 8px; padding: 5px 10px; border-bottom: 1px solid #21262D; color: #8B949E; font-size: 11px; }
+  .pv-notes-head .pv-spacer { flex: 1; }
+  .pv-notes-body { flex: 1; overflow: auto; padding: 10px 14px; white-space: pre-wrap; line-height: 1.65; font-size: 17px; }
+  button { border: 1px solid #30363D; background: #21262D; color: #E6EDF3; border-radius: 5px; padding: 4px 10px; font: 12px inherit; cursor: pointer; }
+  button:hover { background: #30363D; }
+  button.primary { background: #B4372A; border-color: #B4372A; }
+  .pv-blank { position: fixed; inset: 0; z-index: 10; display: none; }
+  body.blank-black .pv-blank { display: block; background: #000; }
+  body.blank-white .pv-blank { display: block; background: #FFF; }
+</style>
+</head>
+<body>
+  <div class="pv-top">
+    <div class="pv-box pv-current"><div class="pv-label">当前页</div><div class="pv-view"><div class="pv-stage"><div class="hb-slide" id="pv-cur"></div></div></div></div>
+    <div class="pv-box pv-next"><div class="pv-label">下一页</div><div class="pv-view"><div class="pv-stage"><div class="hb-slide" id="pv-next"></div></div></div></div>
+  </div>
+  <div class="pv-bar">
+    <span>计时 <b id="pv-timer">00:00</b></span>
+    <button data-act="pause" id="pv-pause">暂停</button>
+    <button data-act="reset">重置</button>
+    <span id="pv-clock">--:--:--</span>
+    <span class="pv-spacer"></span>
+    <span id="pv-page">— / —</span>
+  </div>
+  <div class="pv-notes">
+    <div class="pv-notes-head">演讲者备注<span class="pv-spacer"></span>
+      <button data-act="notes-smaller">A-</button><button data-act="notes-bigger">A+</button>
+    </div>
+    <div class="pv-notes-body" id="pv-notes">等待主窗口开始演示…</div>
+  </div>
+  <div class="pv-bar">
+    <button data-act="prev">← 上一页</button>
+    <button data-act="next" class="primary">下一页 →</button>
+    <button data-act="black">黑屏 B</button>
+    <button data-act="white">白屏 W</button>
+    <span class="pv-spacer"></span>
+    <button data-act="exit">退出演示</button>
+  </div>
+  <div class="pv-blank"></div>
+<script>
+(function () {
+  var lastCur = null, lastNext = null;
+  function fit() {
+    ['.pv-current .pv-stage', '.pv-next .pv-stage'].forEach(function (sel) {
+      var st = document.querySelector(sel);
+      if (!st) return;
+      var v = st.parentElement;
+      var s = Math.min((v.clientWidth - 8) / 1920, (v.clientHeight - 8) / 1080);
+      st.style.transform = 'scale(' + Math.max(0.01, s) + ')';
+    });
+  }
+  function apply(st) {
+    if (!st) return;
+    var cur = document.getElementById('pv-cur');
+    var nxt = document.getElementById('pv-next');
+    if (st.currentHtml !== lastCur) { cur.innerHTML = st.currentHtml || ''; lastCur = st.currentHtml; }
+    if (st.nextHtml !== lastNext) { nxt.innerHTML = st.nextHtml || ''; lastNext = st.nextHtml; }
+    document.getElementById('pv-timer').textContent = st.timer || '00:00';
+    document.getElementById('pv-pause').textContent = st.paused ? '继续' : '暂停';
+    document.getElementById('pv-clock').textContent = st.clock || '';
+    document.getElementById('pv-page').textContent = (st.page || 0) + ' / ' + (st.total || 0);
+    var nb = document.getElementById('pv-notes');
+    nb.textContent = st.notes || '（本页无备注）';
+    nb.style.fontSize = (st.notesSize || 17) + 'px';
+    document.body.classList.remove('blank-black', 'blank-white');
+    if (st.blank) document.body.classList.add(st.blank);
+    fit();
+  }
+  function emit(action) {
+    if (window.__TAURI__ && window.__TAURI__.event) {
+      window.__TAURI__.event.emit('hb-presenter-cmd', { action: action }).catch(function () {});
+    }
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest('button[data-act]');
+    if (b) emit(b.dataset.act);
+  });
+  window.addEventListener('resize', fit);
+  fit();
+  if (window.__TAURI__ && window.__TAURI__.event) {
+    window.__TAURI__.event.listen('hb-presenter-state', function (ev) { apply(ev.payload); });
+  } else {
+    document.getElementById('pv-notes').textContent = '请在活板主窗口通过「演讲者视图」启动演示。';
+  }
+})();
+</script>
+</body>
+</html>

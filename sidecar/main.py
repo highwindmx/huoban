@@ -236,36 +236,8 @@ def _render_svg_native(params: dict) -> str:
 
 def _render_matplotlib(params: dict) -> str:
     """执行用户脚本：从环境变量读 IO 路径，30s 超时；输出 SVG 文本。"""
-    script_rel = params.get("script_rel")
-    cache_path = params.get("cache_path")
-    if not script_rel or not Path(script_rel).exists():
-        raise SidecarError("ENOENT_SOURCE", f"脚本不存在: {script_rel}")
-    out_rel = params.get("output_rel")
-    out_path = Path(out_rel or "assets/render.svg")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env.update({
-        "HUOBAN_INPUT": str(cache_path or ""),
-        "HUOBAN_OUTPUT": str(out_path),
-        "HUOBAN_WIDTH": str(params.get("width") or 1600),
-        "HUOBAN_HEIGHT": str(params.get("height") or 900),
-        # P7a：列选择 / 标题也下发给脚本，模板可直接复用界面选择的列
-        "HUOBAN_TITLE": str(params.get("title") or ""),
-        "HUOBAN_LABEL_COLUMN": str(params.get("label_column") or ""),
-        "HUOBAN_VALUE_COLUMN": str(params.get("value_column") or ""),
-    })
-    try:
-        kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
-        proc = subprocess.run(
-            [sys.executable, str(script_rel)],
-            env=env, capture_output=True, text=True, timeout=RENDER_TIMEOUT, **kw,
-        )
-    except subprocess.TimeoutExpired:
-        raise SidecarError("SCRIPT_TIMEOUT", f"render 超过 {RENDER_TIMEOUT}s")
-    if proc.returncode != 0:
-        raise SidecarError("SCRIPT_RUNTIME_ERROR", proc.stderr.strip()[:2000] or "脚本执行失败")
-    if not out_path.exists():
-        raise SidecarError("SCRIPT_RUNTIME_ERROR", "脚本未生成输出文件")
+    out_path = Path(params.get("output_rel") or "assets/render.svg")
+    _run_script(params.get("script_rel"), params.get("cache_path"), str(out_path), params, "chart")
     return out_path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -278,11 +250,101 @@ def handle_render(params: dict) -> dict:
     return {"asset_svg": svg, "ok": True, "engine": engine}
 
 
+# ---------- U3：table JSON 生产者（脚本表格） ----------
+
+TABLE_KEY_RE = None  # 延迟编译
+
+
+def _validate_table_json(text: str) -> dict:
+    """校验脚本表格输出（V4 §17.2）：columns 非空且 key 唯一合法、rows 为对象数组。"""
+    global TABLE_KEY_RE
+    import re
+    if TABLE_KEY_RE is None:
+        TABLE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    if len(text.encode("utf-8")) > 2 * 1024 * 1024:
+        raise SidecarError("SCHEMA_MISMATCH", "表格 JSON 超过 2 MB 上限")
+    try:
+        obj = json.loads(text)
+    except Exception as exc:
+        raise SidecarError("SCHEMA_MISMATCH", f"表格输出不是合法 JSON：{exc}")
+    if not isinstance(obj, dict):
+        raise SidecarError("SCHEMA_MISMATCH", "表格输出顶层必须是对象")
+    cols = obj.get("columns")
+    if not isinstance(cols, list) or not cols:
+        raise SidecarError("SCHEMA_MISMATCH", "columns 必须是非空数组")
+    seen = set()
+    norm_cols = []
+    for i, c in enumerate(cols):
+        if isinstance(c, str):
+            c = {"key": c, "title": c}
+        if not isinstance(c, dict):
+            raise SidecarError("SCHEMA_MISMATCH", f"columns[{i}] 必须是字符串或对象")
+        key = str(c.get("key") or "")
+        if not TABLE_KEY_RE.match(key):
+            raise SidecarError("SCHEMA_MISMATCH", f"columns[{i}].key 不合法：{key!r}（需匹配 ^[A-Za-z_][A-Za-z0-9_]*$）")
+        if key in seen:
+            raise SidecarError("SCHEMA_MISMATCH", f"columns[{i}].key 重复：{key}")
+        seen.add(key)
+        ctype = str(c.get("type") or "text")
+        if ctype not in ("text", "number", "date"):
+            raise SidecarError("SCHEMA_MISMATCH", f"columns[{i}].type 非法：{ctype}")
+        norm_cols.append({"key": key, "title": str(c.get("title") or key), "type": ctype})
+    rows = obj.get("rows")
+    if not isinstance(rows, list):
+        raise SidecarError("SCHEMA_MISMATCH", "rows 必须是数组")
+    if len(rows) > 5000:
+        raise SidecarError("SCHEMA_MISMATCH", "rows 超过 5000 行上限：请截断并设置 truncated: true")
+    for i, r in enumerate(rows[:5]):
+        if not isinstance(r, dict):
+            raise SidecarError("SCHEMA_MISMATCH", f"rows[{i}] 必须是对象")
+    return {
+        "title": str(obj.get("title") or ""),
+        "columns": norm_cols,
+        "rows": [r for r in rows if isinstance(r, dict)],
+        "truncated": bool(obj.get("truncated")),
+    }
+
+
+def _run_script(script_rel: str, cache_path: str, out_path: str, params: dict, block_type: str = "chart") -> None:
+    """执行包内脚本：通过环境变量传 IO 路径，30s 超时，非零退出即失败。"""
+    if not script_rel or not Path(script_rel).exists():
+        raise SidecarError("ENOENT_SOURCE", f"脚本不存在: {script_rel}")
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.update({
+        "HUOBAN_INPUT": str(cache_path or ""),
+        "HUOBAN_OUTPUT": str(out_p),
+        "HUOBAN_WIDTH": str(params.get("width") or 1600),
+        "HUOBAN_HEIGHT": str(params.get("height") or 900),
+        "HUOBAN_TITLE": str(params.get("title") or ""),
+        "HUOBAN_LABEL_COLUMN": str(params.get("label_column") or ""),
+        "HUOBAN_VALUE_COLUMN": str(params.get("value_column") or ""),
+        "HUOBAN_BLOCK_TYPE": block_type,
+        "HUOBAN_BLOCK_ID": str(params.get("block_id") or ""),
+        "HUOBAN_SCRIPT": str(params.get("script_name") or Path(script_rel).name),
+    })
+    try:
+        kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        proc = subprocess.run(
+            [sys.executable, str(script_rel)],
+            env=env, capture_output=True, text=True, timeout=RENDER_TIMEOUT, **kw,
+        )
+    except subprocess.TimeoutExpired:
+        raise SidecarError("SCRIPT_TIMEOUT", f"脚本执行超过 {RENDER_TIMEOUT}s")
+    if proc.returncode != 0:
+        raise SidecarError("SCRIPT_RUNTIME_ERROR", proc.stderr.strip()[:2000] or "脚本执行失败")
+    if not out_p.exists():
+        raise SidecarError("SCRIPT_RUNTIME_ERROR", "脚本未生成输出文件")
+
+
 # ---------- pipeline（单进程跑完 ingest → render → data_view） ----------
 
 def handle_pipeline(params: dict) -> dict:
-    """一次启动完成三步，减少重复起进程的开销（Rust 侧 data_refresh 走这里）。
-    若 only_if_changed 且 expect_checksum 与本次文件校验和一致，直接返回 unchanged（不渲染）。"""
+    """一次启动完成 ingest → producer → data_view。
+    producer=chart（默认）：内置 svg-native 或用户脚本出 SVG；
+    producer=table：脚本输出 table JSON（V4 §17.2），校验后随结果返回 table。
+    若 only_if_changed 且 expect_checksum 与本次文件校验和一致，直接返回 unchanged。"""
     ingest = handle_ingest({
         "source_id": params.get("source_id", ""),
         "path": params.get("path"),
@@ -292,7 +354,21 @@ def handle_pipeline(params: dict) -> dict:
     expected = params.get("expect_checksum") or ""
     if params.get("only_if_changed") and expected and ingest.get("checksum_sha256") == expected:
         return {"unchanged": True, "ingest": ingest}
+
+    producer = (params.get("producer") or "chart").lower()
     engine = (params.get("engine") or "svg-native").lower()
+    dv = handle_data_view({"cache_path": params.get("cache_path")})
+
+    if producer == "table":
+        script_rel = params.get("script_rel")
+        if not script_rel:
+            raise SidecarError("ENOENT_SOURCE", "脚本表格未绑定脚本")
+        out_path = str(params.get("output_rel") or "table.json")
+        _run_script(script_rel, params.get("cache_path"), out_path, params, "table")
+        raw = Path(out_path).read_text(encoding="utf-8", errors="replace")
+        table = _validate_table_json(raw)
+        return {"unchanged": False, "ingest": ingest, "table": table, "data_view": dv}
+
     render_params = {
         "cache_path": params.get("cache_path"),
         "chart_type": params.get("chart_type") or "bar",
@@ -304,11 +380,9 @@ def handle_pipeline(params: dict) -> dict:
         "engine": engine,
     }
     if engine in ("matplotlib", "python", "script"):
-        # 用户脚本（P7a）：脚本路径由 Rust 写到临时目录后传入，输出写到临时 SVG
         render_params["script_rel"] = params.get("script_path")
         render_params["output_rel"] = params.get("output_rel")
     svg = handle_render(render_params)["asset_svg"]
-    dv = handle_data_view({"cache_path": params.get("cache_path")})
     return {"unchanged": False, "ingest": ingest, "render": {"asset_svg": svg, "ok": True, "engine": engine}, "data_view": dv}
 
 

@@ -1,10 +1,13 @@
-//! 活板文档数据模型，字段与 docs/活板-技术设计-V2.md 第 4 章 schema 对齐。
+//! 活板文档数据模型，字段与 docs/活板-技术设计-V2.md 第 4 章 schema 对齐；
+//! V3 §14 的增量字段（theme 对象 / canvas / block.locked / manifest.capabilities）
+//! 均为可选并带缺省值：旧文档照常读取，缺省时不写出，保持 v0.0.1 包往返稳定。
 
 use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
 
 pub const FORMAT: &str = "hb";
 pub const FORMAT_VERSION: u32 = 1;
-pub const APP_VERSION: &str = "0.1.0";
+pub const APP_VERSION: &str = "0.0.2";
 
 pub const FILE_MANIFEST: &str = "manifest.json";
 pub const FILE_CONTENT: &str = "content.json";
@@ -46,6 +49,9 @@ pub struct Manifest {
     pub created_at: String,
     pub updated_at: String,
     pub app_version: String,
+    /// V3 §14.2：能力标记（如 ["theme-tokens","table-block"]），缺省不写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -64,11 +70,15 @@ pub enum Layer {
     Annotation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct BlockBinding {
+    #[serde(default)]
     pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub script: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub output: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub refresh: String,
 }
 
@@ -81,7 +91,14 @@ pub struct Block {
     pub rect: Rect,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binding: Option<BlockBinding>,
+    /// V3 §14.2：锁定块不可拖动/缩放/编辑，缺省 false 不写出。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     pub content: serde_json::Value,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -101,14 +118,28 @@ pub struct Content {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Source {
     pub id: String,
+    /// U3：界面显示名称（缺省为空，前端回退文件名/源 ID）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     #[serde(rename = "type")]
     pub source_type: String,
+    /// 冻结快照源（模板内置数据）可无外部路径。
+    #[serde(default)]
     pub path: String,
+    #[serde(default = "default_encoding")]
     pub encoding: String,
+    #[serde(default)]
     pub checksum_sha256: String,
+    #[serde(default)]
     pub watch: bool,
+    #[serde(default)]
     pub last_loaded: String,
+    #[serde(default)]
     pub cache: String,
+}
+
+fn default_encoding() -> String {
+    "utf-8-sig".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -137,6 +168,17 @@ pub struct Rule {
     pub action: DoAction,
     #[serde(default)]
     pub note: String,
+    /// U3：规则启用开关，缺省 true（不写出，旧文件往返不变）；停用写 false。
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -163,6 +205,129 @@ pub struct ColorsCfg {
     pub text: String,
 }
 
+/// V3 §14.1 文档主题配色；`series` 为 6 色数据色板。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PaletteCfg {
+    pub primary: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<String>,
+}
+
+/// V3 §14.1 文档主题：缺省为内置「墨纸」。
+/// 旧文档 `layout.theme` 是字符串 id，这里读取时归一为仅 id；
+/// 没有任何覆盖项时仍序列化成字符串，保证旧包往返语义不变。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeCfg {
+    pub id: String,
+    pub title_font: Option<String>,
+    pub body_font: Option<String>,
+    pub palette: Option<PaletteCfg>,
+}
+
+impl Default for ThemeCfg {
+    fn default() -> Self {
+        Self {
+            id: "paper-ink".to_string(),
+            title_font: None,
+            body_font: None,
+            palette: None,
+        }
+    }
+}
+
+impl ThemeCfg {
+    pub fn is_plain_id(&self) -> bool {
+        self.title_font.is_none() && self.body_font.is_none() && self.palette.is_none()
+    }
+}
+
+impl Serialize for ThemeCfg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.is_plain_id() {
+            return serializer.serialize_str(&self.id);
+        }
+        let mut st = serializer.serialize_struct("ThemeCfg", 4)?;
+        st.serialize_field("id", &self.id)?;
+        if let Some(v) = &self.title_font {
+            st.serialize_field("title_font", v)?;
+        }
+        if let Some(v) = &self.body_font {
+            st.serialize_field("body_font", v)?;
+        }
+        if let Some(v) = &self.palette {
+            st.serialize_field("palette", v)?;
+        }
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeCfg {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Full {
+            id: String,
+            #[serde(default)]
+            title_font: Option<String>,
+            #[serde(default)]
+            body_font: Option<String>,
+            #[serde(default)]
+            palette: Option<PaletteCfg>,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Id(String),
+            Full(Full),
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Id(id) => Ok(ThemeCfg {
+                id,
+                title_font: None,
+                body_font: None,
+                palette: None,
+            }),
+            Repr::Full(f) => Ok(ThemeCfg {
+                id: f.id,
+                title_font: f.title_font,
+                body_font: f.body_font,
+                palette: f.palette,
+            }),
+        }
+    }
+}
+
+/// V3 §14.1 画布外观（背景 / 网格）；缺省即白底无网格，不写出。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CanvasCfg {
+    #[serde(default = "default_canvas_bg")]
+    pub background: String,
+    #[serde(default)]
+    pub show_grid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<GridCfg>,
+}
+
+fn default_canvas_bg() -> String {
+    "#FFFFFF".to_string()
+}
+
+impl Default for CanvasCfg {
+    fn default() -> Self {
+        Self {
+            background: default_canvas_bg(),
+            show_grid: false,
+            grid: None,
+        }
+    }
+}
+
+impl CanvasCfg {
+    pub fn is_default(&self) -> bool {
+        self == &CanvasCfg::default()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HeaderCfg {
     pub text: String,
@@ -176,12 +341,16 @@ pub struct FooterCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LayoutCfg {
-    pub theme: String,
+    #[serde(default)]
+    pub theme: ThemeCfg,
     pub font: FontCfg,
     pub grid: GridCfg,
     pub colors: ColorsCfg,
     pub header: HeaderCfg,
     pub footer: FooterCfg,
+    /// V3 §14.1 画布背景/网格；缺省（白底无网格）时不写出。
+    #[serde(default, skip_serializing_if = "CanvasCfg::is_default")]
+    pub canvas: CanvasCfg,
 }
 
 /// 文档完整内存态：5 个 JSON + 包内资源字节。
@@ -214,6 +383,7 @@ impl Document {
                 created_at: now.clone(),
                 updated_at: now,
                 app_version: APP_VERSION.to_string(),
+                capabilities: None,
             },
             content: Content {
                 slides: vec![Slide {
@@ -226,7 +396,7 @@ impl Document {
             annotations: Annotations { rules: vec![] },
             sources: Sources { sources: vec![] },
             layout: LayoutCfg {
-                theme: "default".to_string(),
+                theme: ThemeCfg::default(),
                 font: FontCfg {
                     family: "system-ui".to_string(),
                     h1: 48,
@@ -234,14 +404,15 @@ impl Document {
                 },
                 grid: GridCfg { cols: 12, gap: 0.02 },
                 colors: ColorsCfg {
-                    primary: "#1F6FEB".to_string(),
-                    text: "#24292F".to_string(),
+                    primary: "#B4372A".to_string(),
+                    text: "#1F2328".to_string(),
                 },
                 header: HeaderCfg {
                     text: String::new(),
                     show_page: false,
                 },
                 footer: FooterCfg { text: String::new() },
+                canvas: CanvasCfg::default(),
             },
             extras: std::collections::BTreeMap::new(),
         }

@@ -96,11 +96,19 @@ def main() -> None:
     for name in ("main.py", "pptx_writer.py"):
         shutil.copy2(ROOT / "sidecar" / name, sidecar_dir / name)
 
-    # 3) 示例（打包后可一键打开，CSV 路径相对 demo.hb 目录解析）
+    # 3) 示例（打包后可一键打开，CSV 路径相对 demo.hb 目录解析）与 4 套内置模板
     ex_dir = RES / "examples"
     (ex_dir / "data").mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT / "examples" / "demo.hb", ex_dir / "demo.hb")
     shutil.copy2(ROOT / "examples" / "data" / "sales.csv", ex_dir / "data" / "sales.csv")
+    tpl_src = ROOT / "examples" / "templates"
+    tpl_dir = RES / "templates"
+    if tpl_dir.exists():
+        shutil.rmtree(tpl_dir)
+    tpl_dir.mkdir(parents=True, exist_ok=True)
+    if tpl_src.exists():
+        for hb in sorted(tpl_src.glob("*.hb")):
+            shutil.copy2(hb, tpl_dir / hb.name)
 
     # 4) 清掉 ui 下 __pycache__，避免被打进前端资源
     for pc in (ROOT / "ui").rglob("__pycache__"):
@@ -112,6 +120,7 @@ def main() -> None:
     print(f"  python: {py_exe.relative_to(ROOT)} ({PY_VER})")
     print(f"  sidecar: {(sidecar_dir / 'main.py').relative_to(ROOT)}")
     print(f"  examples: {(ex_dir / 'demo.hb').relative_to(ROOT)}")
+    print(f"  templates: {tpl_dir.relative_to(ROOT)} ({len(list(tpl_dir.glob('*.hb')))} 套)")
 
 
 if __name__ == "__main__":

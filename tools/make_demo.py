@@ -27,7 +27,7 @@ manifest = {
     "cache_format": "json",
     "created_at": now,
     "updated_at": now,
-    "app_version": "0.0.1",
+    "app_version": "0.0.2",
 }
 
 content = {

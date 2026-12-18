@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"P0 骨架权限：核心默认 + 事件","local":true,"windows":["main"],"permissions":["core:default","core:event:default"]}}
+{"default":{"identifier":"default","description":"P0 骨架权限：核心默认 + 事件；U1 加原生文件对话框","local":true,"windows":["main","presenter"],"permissions":["core:default","core:event:default","dialog:default"]}}

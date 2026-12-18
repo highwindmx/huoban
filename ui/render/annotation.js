@@ -4,6 +4,7 @@
 // 再从 SVG 像素换算到块内百分比（考虑 object-fit: contain 的留白）。
 
 import { parse, evalNode, DslError } from '../dsl/parser.js';
+import { getTableData } from '../table-model.js';
 
 const DEFAULT_SVG_W = 1600;
 const DEFAULT_SVG_H = 900;
@@ -17,21 +18,25 @@ const PAD_B = 60;
  * @returns {{applied:number, errors:Array<{ruleId:string,message:string}>}}
  */
 export function renderAnnotations(slideEl, doc, dataView) {
-  const result = { applied: 0, errors: [] };
+  const result = { applied: 0, errors: [], hits: {} };
   if (!slideEl) return result;
   slideEl.querySelectorAll('.hb-annot-layer').forEach((n) => n.remove());
-  if (!doc || !dataView || !Array.isArray(dataView.rows)) return result;
+  clearTableMarks(slideEl);
+  if (!doc) return result;
+  const hasView = !!dataView && Array.isArray(dataView.rows);
 
   const rules = doc.annotations?.rules || [];
   const blocks = collectCurrentBlocks(slideEl);
 
   for (const rule of rules) {
+    if (rule.enabled === false) continue; // U3：停用的规则跳过求值
     const block = blocks.get(rule.target);
     if (!block || !block.el) continue; // 目标块不在本页
-    if (block.type !== 'chart') {
-      result.errors.push({ ruleId: rule.id, message: '目前标注仅支持图表块（表格块在后续版本）' });
+    if (block.type !== 'chart' && block.type !== 'table') {
+      result.errors.push({ ruleId: rule.id, message: `目标块 ${rule.target} 类型 ${block.type} 暂不支持标注` });
       continue;
     }
+    if (block.type === 'chart' && !hasView) continue;
     let ast;
     try {
       ast = parse(rule.when);
@@ -40,13 +45,136 @@ export function renderAnnotations(slideEl, doc, dataView) {
       continue;
     }
     try {
-      result.applied += applyRuleToChart(block, rule, ast, doc, dataView);
+      let applied = 0;
+      if (block.type === 'table') {
+        const pageIdx = doc.content.slides.findIndex((sl) => (sl.blocks || []).some((b) => b.id === rule.target));
+        const blockDef = pageIdx >= 0 ? doc.content.slides[pageIdx].blocks.find((b) => b.id === rule.target) : null;
+        if (!blockDef) continue;
+        applied = applyRuleToTable(block, blockDef, rule, ast, doc, dataView);
+      } else {
+        applied = applyRuleToChart(block, rule, ast, doc, dataView);
+      }
+      result.applied += applied;
+      result.hits[rule.id] = (result.hits[rule.id] || 0) + applied;
     } catch (e) {
       const msg = e instanceof DslError ? e.message : String(e?.message || e);
       result.errors.push({ ruleId: rule.id, message: `求值失败：${msg}` });
     }
   }
   return result;
+}
+
+function clearTableMarks(slideEl) {
+  slideEl.querySelectorAll('.hb-table td.hb-cell-hl').forEach((td) => {
+    td.classList.remove('hb-cell-hl');
+    td.style.removeProperty('--cell-fill');
+  });
+  slideEl.querySelectorAll('.hb-table .hb-cell-tag').forEach((n) => n.remove());
+}
+
+function hexToRgba(hex, alpha) {
+  const s = String(hex || '').trim().replace('#', '');
+  const h = s.length === 3 ? s.split('').map((c) => c + c).join('') : s;
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return `rgba(255, 209, 102, ${alpha})`;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+function applyTableCell(td, kind, action) {
+  if (!td) return;
+  const fill = action.fill ? hexToRgba(action.fill, 0.34) : '';
+  if (kind === 'highlight' || kind === 'marker') {
+    td.classList.add('hb-cell-hl');
+    if (fill) td.style.setProperty('--cell-fill', fill);
+  }
+  if (kind === 'label' || kind === 'marker') {
+    const old = td.querySelector('.hb-cell-tag');
+    if (old) old.remove();
+    const tag = document.createElement('span');
+    tag.className = 'hb-cell-tag';
+    if (kind === 'marker') {
+      tag.textContent = action.label ? `▲ ${action.label}` : '●';
+      tag.title = action.label || '标注命中';
+    } else {
+      tag.textContent = action.label || '';
+      if (!tag.textContent) return;
+    }
+    if (action.fill && kind === 'label') tag.style.background = action.fill;
+    td.appendChild(tag);
+  }
+}
+
+/** U3：表格块 cell 标注（highlight 填色 / label 文字标签 / marker 降级为高亮+角标）。 */
+function applyRuleToTable(hit, blockDef, rule, ast, doc, dataView) {
+  const { table, error } = getTableData(blockDef, doc, dataView);
+  if (!table || !hit.el) return 0;
+  const action = rule.do || {};
+  const kind = action.kind || 'highlight';
+  const scope = rule.scope || 'cell';
+  let applied = 0;
+  let evaluated = 0;
+  let firstErr = null;
+
+  if (scope === 'cell' || scope === 'point') {
+    const tds = new Map();
+    hit.el.querySelectorAll('.hb-table td[data-col]').forEach((td) => {
+      tds.set(`${td.dataset.rowIndex}:${td.dataset.col}`, td);
+    });
+    const rows = table.rows.map((r, i) => {
+      const o = {};
+      table.columns.forEach((c) => {
+        const raw = r[c.key];
+        o[c.key] = c.type === 'number' && raw !== '' && raw != null ? Number(raw) : raw;
+      });
+      return o;
+    });
+    for (let i = 0; i < table.rows.length; i++) {
+      const baseRow = rows[i];
+      for (const c of table.columns) {
+        const raw = table.rows[i][c.key];
+        const value = c.type === 'number' && raw !== '' && raw != null && Number.isFinite(Number(raw)) ? Number(raw) : raw;
+        const rowCtx = { ...baseRow, value, col: c.key, row_index: i };
+        const ctx = { row: rowCtx, dataset: rows, metricColumn: 'value' };
+        let matched = false;
+        try {
+          matched = Boolean(evalNode(ast, ctx));
+          evaluated++;
+        } catch (e) {
+          // 单元格值类型不参与比较（如文本列遇到 `value > 400`）按不命中跳过；
+          // 若所有单元格都求值异常（例如表达式引用了不存在的字段）则整体报错。
+          if (!firstErr) firstErr = e;
+          continue;
+        }
+        if (!matched) continue;
+        const td = tds.get(`${i}:${c.key}`) || hit.el.querySelector(`.hb-table td[data-col="${cssEscape(c.key)}"][data-row-index="${i}"]`);
+        applyTableCell(td, kind, action);
+        applied++;
+      }
+    }
+    if (evaluated === 0 && firstErr) throw firstErr;
+    return applied;
+  }
+
+  // series / whole：整表求值一次 → 全表高亮或角标
+  const ctx = { row: {}, dataset: table.rows, metricColumn: 'value' };
+  if (!Boolean(evalNode(ast, ctx))) return 0;
+  const cells = hit.el.querySelectorAll('.hb-table td[data-col]');
+  if (kind === 'label') {
+    const layer = ensureLayer(hit.el);
+    const badge = document.createElement('div');
+    badge.className = 'hb-annot hb-annot-badge';
+    badge.textContent = action.label || '标注';
+    layer.appendChild(badge);
+    return 1;
+  }
+  cells.forEach((td) => applyTableCell(td, kind, action));
+  return cells.length;
+}
+
+function cssEscape(v) {
+  return String(v).replace(/["\\]/g, '\\$&');
 }
 
 function collectCurrentBlocks(slideEl) {

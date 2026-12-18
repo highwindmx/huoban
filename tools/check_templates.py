@@ -1,7 +1,8 @@
-"""P7a 脚本模板断言：驱动 sidecar pipeline(engine=python) 跑每个内置模板脚本。
+"""P7a/U3 脚本模板断言：驱动 sidecar pipeline(engine=python) 跑每个内置模板脚本。
 
 用法：python tools/check_templates.py
-断言：模板文件齐全、每个模板能读临时 cache 输出合法 SVG（XML 可解析）、
+断言：模板文件齐全、图表模板能读临时 cache 输出合法 SVG（XML 可解析）、
+     表格模板（producer=table）输出合法 table JSON（列 key 合法唯一、行数一致）、
      界面选择的标签列/数值列/标题经环境变量生效、语法错脚本报 SCRIPT_RUNTIME_ERROR。
 全部用临时目录，不污染项目。
 """
@@ -30,6 +31,7 @@ EXPECT = {
     "scatter": "<circle",
     "waterfall": "stroke-dasharray",
 }
+TABLE_NAMES = ["table_summary", "table_pivot", "table_derived", "table_blank"]
 
 
 def call_batch(requests):
@@ -49,11 +51,13 @@ with tempfile.TemporaryDirectory(prefix="huoban_p7a_") as td:
     cache_path = td / "cache.json"
 
     names = sorted(p.stem for p in TEMPLATES.glob("*.py"))
+    table_names = [n for n in names if n.startswith("table_")]
+    chart_names = [n for n in names if n not in table_names]
     reqs = [{"id": 1, "method": "ingest", "params": {
         "source_id": "src1", "path": str(csv_path),
         "encoding": "utf-8-sig", "cache_path": str(cache_path),
     }}]
-    for i, name in enumerate(names, start=10):
+    for i, name in enumerate(chart_names, start=10):
         reqs.append({"id": i, "method": "pipeline", "params": {
             "source_id": "src1", "path": str(csv_path), "encoding": "utf-8-sig",
             "cache_path": str(cache_path),
@@ -61,6 +65,17 @@ with tempfile.TemporaryDirectory(prefix="huoban_p7a_") as td:
             "script_path": str(TEMPLATES / f"{name}.py"),
             "output_rel": str(td / f"{name}.svg"),
             "label_column": "region", "value_column": "revenue",
+            "title": f"{name} 测试",
+            "only_if_changed": False, "expect_checksum": "",
+        }})
+    for i, name in enumerate(table_names, start=20):
+        reqs.append({"id": i, "method": "pipeline", "params": {
+            "producer": "table",
+            "source_id": "src1", "path": str(csv_path), "encoding": "utf-8-sig",
+            "cache_path": str(cache_path),
+            "script_rel": str(TEMPLATES / f"{name}.py"),
+            "output_rel": str(td / f"{name}.table.json"),
+            "block_id": "tbl1",
             "title": f"{name} 测试",
             "only_if_changed": False, "expect_checksum": "",
         }})
@@ -89,10 +104,10 @@ with tempfile.TemporaryDirectory(prefix="huoban_p7a_") as td:
 
     resps = {r["id"]: r for r in call_batch(reqs)}
     checks = {}
-    checks["模板齐全(bar/line/scatter/waterfall)"] = set(names) == set(EXPECT.keys())
+    checks["模板齐全(4 图表 + 4 表格)"] = set(chart_names) == set(EXPECT.keys()) and set(table_names) == set(TABLE_NAMES)
     checks["ingest ok"] = resps.get(1, {}).get("ok") is True
 
-    for i, name in enumerate(names, start=10):
+    for i, name in enumerate(chart_names, start=10):
         r = resps.get(i, {})
         svg = r.get("result", {}).get("render", {}).get("asset_svg", "")
         ok = r.get("ok") is True
@@ -106,6 +121,36 @@ with tempfile.TemporaryDirectory(prefix="huoban_p7a_") as td:
         checks[f"{name} 模板运行 ok"] = ok
         checks[f"{name} SVG 可解析且含标签"] = xml_ok and "华东" in svg and EXPECT.get(name, "") in svg
         checks[f"{name} 标题走 HUOBAN_TITLE"] = f"{name} 测试" in svg
+
+    # 表格模板：输出 table JSON（key 合法唯一、类型合法、行覆盖完整、标题走环境变量）
+    import re
+    for i, name in enumerate(table_names, start=20):
+        r = resps.get(i, {})
+        ok = r.get("ok") is True
+        table = r.get("result", {}).get("table", {}) if ok else {}
+        cols = table.get("columns") or []
+        rows = table.get("rows") or []
+        keys = [c.get("key", "") for c in cols]
+        keys_ok = bool(keys) and len(set(keys)) == len(keys) and all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k) for k in keys)
+        types_ok = all(c.get("type") in ("text", "number", "date") for c in cols)
+        rows_ok = bool(rows) and all(isinstance(rw, dict) and set(rw.keys()) == set(keys) for rw in rows)
+        checks[f"{name} 表格脚本运行 ok"] = ok
+        checks[f"{name} table JSON 合法(key/type/rows)"] = keys_ok and types_ok and rows_ok
+        checks[f"{name} 标题走 HUOBAN_TITLE"] = f"{name} 测试" in str(table.get("title", ""))
+
+    by_name = {}
+    for i, name in enumerate(table_names, start=20):
+        if resps.get(i, {}).get("ok"):
+            by_name[name] = resps[i].get("result", {}).get("table", {})
+    tsum = by_name.get("table_summary", {})
+    tsum_keys = [c.get("key") for c in tsum.get("columns", [])]
+    checks["table_summary 分组汇总列(revenue_sum/count/share)"] = "revenue_sum" in tsum_keys and "count" in tsum_keys and "share" in tsum_keys and len(tsum.get("rows", [])) == 4
+    tpiv = by_name.get("table_pivot", {})
+    checks["table_pivot 透视列以 p_ 前缀展开"] = len(tpiv.get("columns", [])) >= 3 and any(str(c.get("key", "")).startswith("p_") for c in tpiv.get("columns", []))
+    tder = by_name.get("table_derived", {})
+    checks["table_derived 追加 change 派生列"] = any(c.get("key") == "change" for c in tder.get("columns", [])) and len(tder.get("rows", [])) == 4
+    tblk = by_name.get("table_blank", {})
+    checks["table_blank 透传 4 行原数据"] = len(tblk.get("rows", [])) == 4 and any("华东" in json.dumps(rw, ensure_ascii=False) for rw in tblk.get("rows", []))
 
     alt = resps.get(line_alt_id, {})
     alt_svg = alt.get("result", {}).get("render", {}).get("asset_svg", "")

@@ -7,6 +7,11 @@ export const TEMPLATE_META = [
   { id: 'line', name: '折线图', file: 'templates/line.py', desc: '折线 + 数据点，带淡网格，几何与内置一致（标注可对齐）' },
   { id: 'scatter', name: '散点图', file: 'templates/scatter.py', desc: '类别点图：带纵轴刻度、横向网格与数值标签' },
   { id: 'waterfall', name: '瀑布图', file: 'templates/waterfall.py', desc: '把数值列当增量逐项累加，涨蓝跌红，柱间虚线相连' },
+  // U3 表格脚本模板（输出 table JSON，绑定到 table 块）
+  { id: 'table_summary', name: '表格 · 分组汇总', file: 'templates/table_summary.py', kind: 'table', desc: '按首列分组汇总数值列，附条数与占比' },
+  { id: 'table_pivot', name: '表格 · 行列透视', file: 'templates/table_pivot.py', kind: 'table', desc: '首列为行、第二个分类列为列，数值列求和' },
+  { id: 'table_derived', name: '表格 · 派生列', file: 'templates/table_derived.py', kind: 'table', desc: '透传原列并追加「较上行变化」派生列' },
+  { id: 'table_blank', name: '表格 · 透传骨架', file: 'templates/table_blank.py', kind: 'table', desc: '最小骨架：读入数据并原样输出 table JSON' },
 ];
 
 /** 新建空白脚本时的起始内容（保持可运行：读 cache 写一个最小 SVG）。 */

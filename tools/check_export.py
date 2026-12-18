@@ -49,6 +49,20 @@ MODEL = {
                      {"text": "图 1", "fontPx": 26, "bold": True, "color": "24292F"},
                      {"text": "  各区域年度营收（单位：万元）", "fontPx": 26, "color": "57606A"},
                  ], "ctr")]},
+                # U3：表格块（含 cell 高亮、标签、截断表尾）
+                {"kind": "text", "rect": {"x": 0.55, "y": 0.3, "w": 0.4, "h": 0.05},
+                 "anchor": "b", "paragraphs": [run_text([{"text": "区域明细", "fontPx": 30, "bold": True, "color": "24292F"}])]},
+                {"kind": "table", "rect": {"x": 0.55, "y": 0.36, "w": 0.4, "h": 0.3},
+                 "columns": [{"key": "region", "title": "区域", "type": "text"},
+                             {"key": "revenue", "title": "营收", "type": "number"}],
+                 "rows": [
+                     [{"text": "华东", "num": False, "fill": "rgba(255, 209, 102, 0.34)", "tag": "▲ 峰值"},
+                      {"text": "428", "num": True, "fill": "rgba(255, 209, 102, 0.34)", "tag": ""}],
+                     [{"text": "华北", "num": False, "fill": "", "tag": ""},
+                      {"text": "356", "num": True, "fill": "", "tag": ""}],
+                 ],
+                 "showHeader": True, "zebra": True, "density": "normal",
+                 "totalRows": 10, "truncated": True, "shownRows": 2},
             ],
         },
         {
@@ -148,6 +162,14 @@ def main():
     checks["字体字号写入(76px→38pt)"] = 'sz="3800"' in s1 and 'Microsoft YaHei' in s1
     checks["内容类型覆盖各页与备注"] = ct.count("presentationml.slide+xml") == 2 and ct.count("notesSlide+xml") == 1 and 'Extension="png"' in ct
     checks["媒体字节一致"] = z.read("ppt/media/image1.png") == base64.b64decode(PNG_1X1)
+    # U3：表格导出（a:tbl）
+    checks["表格写入 a:tbl 与标题"] = "<a:tbl>" in s1 and "<a:gridCol" in s1 and "区域明细" in s1
+    checks["表格表头/数值单元格/截断表尾合并"] = (
+        "区域" in s1 and "营收" in s1 and "428" in s1
+        and "共 10 行，仅展示前 2 行" in s1 and 'gridSpan="2"' in s1 and 'hMerge="1"' in s1
+    )
+    checks["cell 高亮底色(rgba→RGB)与标签写入单元格"] = "FFEFCB" in s1 and "峰值" in s1
+    checks["表格样式(表头底纹/斑马/密度字号)"] = 'val="F3F4F6"' in s1 and 'val="F8F9FA"' in s1 and 'sz="1000"' in s1
 
     # 可选：python-pptx 打开校验
     pptx_opened = None

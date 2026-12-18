@@ -365,6 +365,7 @@ fn run_pipeline(
     } else {
         document.sources.sources.push(model::Source {
             id: source_id.to_string(),
+            name: String::new(),
             source_type: "csv".to_string(),
             path: source_path.to_string(),
             encoding: "utf-8-sig".to_string(),
@@ -393,6 +394,366 @@ fn run_pipeline(
         asset: Some(asset_name.to_string()),
         error: None,
     }
+}
+
+// ---------- U3：数据源工作台（预览 / 导入刷新） + 脚本表格 ----------
+
+#[derive(Debug, Serialize)]
+pub struct SourcePreviewResult {
+    pub ok: bool,
+    pub columns: Vec<String>,
+    pub rows: Vec<serde_json::Value>,
+    pub schema: serde_json::Value,
+    pub row_count: usize,
+    pub error: Option<String>,
+}
+
+impl SourcePreviewResult {
+    fn fail(msg: String) -> Self {
+        SourcePreviewResult {
+            ok: false,
+            columns: vec![],
+            rows: vec![],
+            schema: serde_json::Value::Null,
+            row_count: 0,
+            error: Some(msg),
+        }
+    }
+}
+
+/// 预览 CSV：调 sidecar ingest 解析到临时缓存，返回列、前 50 行、推断类型与总行数。
+#[tauri::command]
+pub async fn source_preview(path: String, encoding: Option<String>) -> SourcePreviewResult {
+    let encoding = encoding.unwrap_or_else(|| "utf-8-sig".to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        let tmp = std::env::temp_dir().join(format!("huoban_srcprev_{}", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = std::fs::create_dir_all(&tmp) {
+            return SourcePreviewResult::fail(format!("创建临时目录失败: {e}"));
+        }
+        let cache_path = tmp.join("cache.json");
+        let cache_str = cache_path.to_string_lossy().replace('\\', "/");
+        let out = sidecar::call(
+            "ingest",
+            serde_json::json!({
+                "source_id": "preview",
+                "path": path,
+                "encoding": encoding,
+                "cache_path": cache_str,
+            }),
+        );
+        let res = match out {
+            Ok(_) => {
+                let bytes = std::fs::read(&cache_path).unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                let columns = v
+                    .get("columns")
+                    .and_then(|c| c.as_array())
+                    .map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let all_rows = v.get("rows").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+                let row_count = all_rows.len();
+                let rows: Vec<serde_json::Value> = all_rows.into_iter().take(50).collect();
+                let schema = v.get("schema").cloned().unwrap_or(serde_json::Value::Null);
+                if columns.is_empty() {
+                    SourcePreviewResult::fail("CSV 为空或没有表头列".to_string())
+                } else {
+                    SourcePreviewResult {
+                        ok: true,
+                        columns,
+                        rows,
+                        schema,
+                        row_count,
+                        error: None,
+                    }
+                }
+            }
+            Err(e) => SourcePreviewResult::fail(format!("解析失败: {e}")),
+        };
+        let _ = std::fs::remove_dir_all(&tmp);
+        res
+    })
+    .await
+    .unwrap_or_else(|e| SourcePreviewResult::fail(format!("预览线程失败: {e}")))
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceImportResult {
+    pub ok: bool,
+    pub document: Option<model::Document>,
+    pub data_view: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+impl SourceImportResult {
+    fn fail(msg: String) -> Self {
+        SourceImportResult {
+            ok: false,
+            document: None,
+            data_view: None,
+            error: Some(msg),
+        }
+    }
+}
+
+/// 导入/刷新一个 CSV 数据源：ingest 到包内 cache/<source_id>.json，更新 sources.json 元数据。
+#[tauri::command]
+pub async fn source_import(
+    mut document: model::Document,
+    source_id: String,
+    path: String,
+    encoding: Option<String>,
+    watch: Option<bool>,
+    name: Option<String>,
+) -> SourceImportResult {
+    let encoding = encoding.unwrap_or_else(|| "utf-8-sig".to_string());
+    let watch = watch.unwrap_or(true);
+    let name = name.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        let sid = source_id.trim().to_string();
+        if sid.is_empty() {
+            return SourceImportResult::fail("源 ID 不能为空".to_string());
+        }
+        let tmp = std::env::temp_dir().join(format!("huoban_srcimp_{}", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = std::fs::create_dir_all(&tmp) {
+            return SourceImportResult::fail(format!("创建临时目录失败: {e}"));
+        }
+        let cache_path = tmp.join("cache.json");
+        let cache_str = cache_path.to_string_lossy().replace('\\', "/");
+        let out = match sidecar::call(
+            "ingest",
+            serde_json::json!({
+                "source_id": sid,
+                "path": path,
+                "encoding": encoding,
+                "cache_path": cache_str,
+            }),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return SourceImportResult::fail(format!("数据源解析失败: {e}"));
+            }
+        };
+        let cache_bytes = match std::fs::read(&cache_path) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return SourceImportResult::fail(format!("读取数据缓存失败: {e}"));
+            }
+        };
+        let cache_val: serde_json::Value = serde_json::from_slice(&cache_bytes).unwrap_or(serde_json::Value::Null);
+        let columns = cache_val.get("columns").cloned().unwrap_or(serde_json::Value::Null);
+        let rows = cache_val.get("rows").cloned().unwrap_or(serde_json::Value::Null);
+        let row_count = cache_val.get("row_count").and_then(|x| x.as_u64()).unwrap_or(0);
+        let checksum = out
+            .get("checksum_sha256")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        let now = chrono::Local::now().to_rfc3339();
+        if let Some(src) = document.sources.sources.iter_mut().find(|s| s.id == sid) {
+            if !name.trim().is_empty() {
+                src.name = name.trim().to_string();
+            }
+            src.source_type = "csv".to_string();
+            src.path = path.clone();
+            src.encoding = encoding.clone();
+            src.checksum_sha256 = checksum;
+            src.watch = watch;
+            src.last_loaded = now;
+            src.cache = format!("cache/{sid}.json");
+        } else {
+            document.sources.sources.push(model::Source {
+                id: sid.clone(),
+                name: name.trim().to_string(),
+                source_type: "csv".to_string(),
+                path: path.clone(),
+                encoding: encoding.clone(),
+                checksum_sha256: checksum,
+                watch,
+                last_loaded: now,
+                cache: format!("cache/{sid}.json"),
+            });
+        }
+        document.extras.insert(format!("cache/{sid}.json"), cache_bytes);
+        document.touch();
+        let _ = std::fs::remove_dir_all(&tmp);
+        SourceImportResult {
+            ok: true,
+            document: Some(document.clone()),
+            data_view: Some(serde_json::json!({
+                "source_id": sid,
+                "columns": columns,
+                "rows": rows,
+                "row_count": row_count,
+            })),
+            error: None,
+        }
+    })
+    .await
+    .unwrap_or_else(|e| SourceImportResult::fail(format!("导入线程失败: {e}")))
+}
+
+#[derive(Debug, Serialize)]
+pub struct TableRefreshResult {
+    pub ok: bool,
+    pub document: Option<model::Document>,
+    pub table: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+impl TableRefreshResult {
+    fn fail(msg: String) -> Self {
+        TableRefreshResult {
+            ok: false,
+            document: None,
+            table: None,
+            error: Some(msg),
+        }
+    }
+}
+
+/// 运行脚本表格（V4 §17.2）：脚本输出 table JSON → 校验 → 快照写 extras["cache/tables/<block_id>.json"]。
+/// 失败时不改文档（保留上次快照，由前端提示「脚本出错，显示上次结果」）。
+#[tauri::command]
+pub async fn data_refresh_table(
+    mut document: model::Document,
+    block_id: String,
+    source_path: String,
+    source_id: String,
+    script: String,
+) -> TableRefreshResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some((slide_idx, block_idx)) = document
+            .content
+            .slides
+            .iter()
+            .enumerate()
+            .find_map(|(si, s)| {
+                s.blocks
+                    .iter()
+                    .position(|b| b.id == block_id && b.block_type == "table")
+                    .map(|bi| (si, bi))
+            })
+        else {
+            return TableRefreshResult::fail(format!("找不到表格块：{block_id}"));
+        };
+        let script_rel = if script.trim().is_empty() {
+            document.content.slides[slide_idx].blocks[block_idx]
+                .binding
+                .as_ref()
+                .map(|b| b.script.clone())
+                .unwrap_or_default()
+        } else {
+            script.clone()
+        };
+        if script_rel.trim().is_empty() {
+            return TableRefreshResult::fail("该表格块未绑定脚本".to_string());
+        }
+        let Some(script_bytes) = document.extras.get(&script_rel).cloned() else {
+            return TableRefreshResult::fail(format!("脚本不存在：{script_rel}"));
+        };
+        let path_trim = source_path.trim();
+        if path_trim.is_empty() {
+            return TableRefreshResult::fail("数据源没有外部文件（已固化快照或未设置路径），无法运行脚本表格".to_string());
+        }
+        let tmp = std::env::temp_dir().join(format!("huoban_tbl_{}", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = std::fs::create_dir_all(&tmp) {
+            return TableRefreshResult::fail(format!("创建临时目录失败: {e}"));
+        }
+        let script_file = tmp.join("script.py");
+        if let Err(e) = std::fs::write(&script_file, &script_bytes) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return TableRefreshResult::fail(format!("写入临时脚本失败: {e}"));
+        }
+        let cache_path = tmp.join("cache.json");
+        let out_file = tmp.join("table.json");
+        let to_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let title = document.content.slides[slide_idx].blocks[block_idx]
+            .content
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let params = serde_json::json!({
+            "producer": "table",
+            "source_id": source_id,
+            "path": path_trim,
+            "encoding": "utf-8-sig",
+            "cache_path": to_str(&cache_path),
+            "script_rel": to_str(&script_file),
+            "output_rel": to_str(&out_file),
+            "block_id": block_id,
+            "script_name": script_rel,
+            "title": if title.is_empty() { document.manifest.title.clone() } else { title },
+            "only_if_changed": false,
+            "expect_checksum": "",
+        });
+        let out = match sidecar::call("pipeline", params) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return TableRefreshResult::fail(format!("运行脚本表格失败: {e}"));
+            }
+        };
+        let table = out.get("table").cloned().unwrap_or(serde_json::Value::Null);
+        let raw = match std::fs::read(&out_file) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return TableRefreshResult::fail(format!("读取表格输出失败: {e}"));
+            }
+        };
+        let table_rel = format!("cache/tables/{block_id}.json");
+        document.extras.insert(table_rel.clone(), raw);
+        {
+            let blk = &mut document.content.slides[slide_idx].blocks[block_idx];
+            if blk.binding.is_none() {
+                blk.binding = Some(model::BlockBinding::default());
+            }
+            if let Some(b) = blk.binding.as_mut() {
+                b.script = script_rel.clone();
+                b.output = table_rel;
+                if b.source.is_empty() {
+                    b.source = source_id.clone();
+                }
+                if b.refresh.is_empty() {
+                    b.refresh = "on_source_change".to_string();
+                }
+            }
+            if blk.content.get("mode").and_then(|m| m.as_str()) == Some("static") {
+                if let Some(obj) = blk.content.as_object_mut() {
+                    obj.insert("mode".to_string(), serde_json::json!("source"));
+                }
+            }
+        }
+        let checksum = out
+            .get("ingest")
+            .and_then(|i| i.get("checksum_sha256"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string();
+        let now = chrono::Local::now().to_rfc3339();
+        if let Some(src) = document.sources.sources.iter_mut().find(|s| s.id == source_id) {
+            src.path = path_trim.to_string();
+            src.checksum_sha256 = checksum;
+            src.last_loaded = now;
+            src.watch = true;
+        }
+        if let Ok(cache_bytes) = std::fs::read(&cache_path) {
+            document.extras.insert(format!("cache/{source_id}.json"), cache_bytes);
+        }
+        document.touch();
+        let _ = std::fs::remove_dir_all(&tmp);
+        TableRefreshResult {
+            ok: true,
+            document: Some(document.clone()),
+            table: Some(table),
+            error: None,
+        }
+    })
+    .await
+    .unwrap_or_else(|e| TableRefreshResult::fail(format!("表格刷新线程失败: {e}")))
 }
 
 // ---------- P7 导出 ----------
@@ -456,4 +817,162 @@ pub async fn export_pptx(
 #[tauri::command]
 pub fn demo_path() -> Option<String> {
     sidecar::demo_path().map(|p| p.to_string_lossy().replace('\\', "/"))
+}
+
+// ---------- U5 导出中心 / 双屏演讲者视图 ----------
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ExportFile {
+    pub path: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SaveFilesResult {
+    pub ok: bool,
+    pub count: usize,
+    pub bytes: u64,
+    pub dir: String,
+    pub error: Option<String>,
+}
+
+fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').collect();
+    if clean.len() % 4 == 1 {
+        return Err("非法 base64 长度".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        let mut acc: u32 = 0;
+        let mut bits = 0;
+        for &b in chunk {
+            let idx = TABLE.iter().position(|&x| x == b).ok_or("非法 base64 字符")? as u32;
+            acc = (acc << 6) | idx;
+            bits += 6;
+        }
+        let nbytes = chunk.len() - 1;
+        for i in (0..nbytes).rev() {
+            out.push(((acc >> (6 * (nbytes - 1 - i))) & 0xFF) as u8);
+        }
+        let _ = bits;
+    }
+    Ok(out)
+}
+
+/// U5 PNG 导出：前端把每页栅格化为 PNG base64，Rust 落盘到所选文件夹。
+#[tauri::command]
+pub async fn save_files(dir: String, files: Vec<ExportFile>) -> SaveFilesResult {
+    let dir_for_result = dir.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || -> Result<SaveFilesResult, String> {
+        let dir_p = PathBuf::from(&dir);
+        std::fs::create_dir_all(&dir_p).map_err(|e| format!("创建输出文件夹失败: {e}"))?;
+        let mut bytes = 0u64;
+        for f in &files {
+            let data = decode_b64(&f.data_b64)?;
+            let path = Path::new(&f.path);
+            if path.is_absolute() {
+                std::fs::write(path, &data).map_err(|e| format!("写入失败 {}: {e}", f.path))?;
+            } else {
+                std::fs::write(dir_p.join(path), &data).map_err(|e| format!("写入失败 {}: {e}", f.path))?;
+            }
+            bytes += data.len() as u64;
+        }
+        Ok(SaveFilesResult { ok: true, count: files.len(), bytes, dir, error: None })
+    })
+    .await;
+    match result {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => SaveFilesResult { ok: false, count: 0, bytes: 0, dir: dir_for_result.clone(), error: Some(e) },
+        Err(e) => SaveFilesResult { ok: false, count: 0, bytes: 0, dir: dir_for_result, error: Some(e.to_string()) },
+    }
+}
+
+#[tauri::command]
+pub fn reveal_path(path: String) -> serde_json::Value {
+    let p = PathBuf::from(&path);
+    let is_dir = p.is_dir();
+    let target = if is_dir { p.clone() } else { p.parent().unwrap_or(Path::new(".")).to_path_buf() };
+    let res = if cfg!(windows) {
+        let mut cmd = std::process::Command::new("explorer");
+        if is_dir {
+            cmd.arg(&target);
+        } else {
+            cmd.arg(format!("/select,\"{}\"", path.replace('/', "\\")));
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    } else {
+        std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    };
+    match res {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }),
+    }
+}
+
+#[tauri::command]
+pub fn display_info(app: AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    let count = app
+        .get_webview_window("main")
+        .and_then(|w| w.available_monitors().ok())
+        .map(|m| m.len())
+        .unwrap_or(1);
+    serde_json::json!({ "count": count, "extended": count >= 2 })
+}
+
+/// U5 演讲者视图：多屏时在副屏建第二个窗口；单屏或创建失败时返回失败，前端回退单屏 HUD。
+#[tauri::command]
+pub fn presenter_open(app: AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    let main = app.get_webview_window("main");
+    let monitors = main.as_ref().and_then(|w| w.available_monitors().ok()).unwrap_or_default();
+    let count = monitors.len();
+    if count < 2 {
+        return serde_json::json!({ "ok": false, "reason": "未检测到第二显示器", "count": count });
+    }
+    if let Some(win) = app.get_webview_window("presenter") {
+        let _ = win.set_focus();
+        return serde_json::json!({ "ok": true, "reused": true, "count": count });
+    }
+    let scale = main.as_ref().and_then(|w| w.scale_factor().ok()).unwrap_or(1.0);
+    let mon = &monitors[1];
+    let x = mon.position().x as f64 / scale;
+    let y = mon.position().y as f64 / scale;
+    let w = mon.size().width as f64 / scale;
+    let h = mon.size().height as f64 / scale;
+    let builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        "presenter",
+        tauri::WebviewUrl::App("presenter.html".into()),
+    )
+    .title("活板 · 演讲者视图")
+    .inner_size(w.max(640.0), h.max(480.0))
+    .position(x, y)
+    .resizable(true);
+    match builder.build() {
+        Ok(_) => serde_json::json!({ "ok": true, "reused": false, "count": count }),
+        Err(e) => serde_json::json!({ "ok": false, "reason": format!("创建演讲者窗口失败: {e}"), "count": count }),
+    }
+}
+
+#[tauri::command]
+pub fn presenter_update(app: AppHandle, payload: serde_json::Value) -> serde_json::Value {
+    let _ = app.emit("hb-presenter-state", payload);
+    serde_json::json!({ "ok": true })
+}
+
+#[tauri::command]
+pub fn presenter_close(app: AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    if let Some(win) = app.get_webview_window("presenter") {
+        let _ = win.close();
+    }
+    serde_json::json!({ "ok": true })
 }

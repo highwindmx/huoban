@@ -20,6 +20,7 @@ export function createCanvas(host, opts = {}) {
   const renderBlock = opts.renderBlock || (() => {});
   const onNavigate = opts.onNavigate || (() => {});
   const onZoom = opts.onZoom || (() => {});
+  const onAfterRender = opts.onAfterRender || (() => {});
 
   // 清空宿主里的占位内容，否则占位 flex 子项会把画布挤偏。
   host.replaceChildren();
@@ -92,6 +93,7 @@ export function createCanvas(host, opts = {}) {
       renderBlock(slide, block, ctx);
     }
     onNavigate(pageIndex, doc.content.slides.length);
+    onAfterRender(pageIndex);
   }
 
   function setDocument(nextDoc, keepPage = false) {

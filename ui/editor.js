@@ -1,225 +1,650 @@
-// P2/P4/P6 WYSIWYG 编辑：事件委托绑定在 slide 容器上（DOM 重建无需重绑）。
-// - 拖拽：pointer 事件改 rect，px→归一化反向换算；不限制边界（允许块拖出画布）
-// - 缩放：选中块右下角手柄拖拽改 w/h（文本 / 图片 / 图表 / 版式件通用）
-// - 就地编辑：dblclick 进入 contenteditable，blur 经块渲染器 commitEdit 写回模型
+// U2 WYSIWYG 编辑：事件委托绑定在 slide 容器上（DOM 重建无需重绑）。
+// - 选择：单击单选；Shift+单击加选/减选；空白拖动框选；Ctrl+A 全选；Esc 逐级取消
+// - 拖拽：多选整体移动；拖出画布仍可见；吸附到画布/其他块的边与中线（8px 屏幕阈值，Alt 临时关闭）
+// - 缩放：8 向手柄（四角 + 四边中点），角手柄 Shift 锁比例；最小 2%
+// - 就地编辑：双击文本类块进入 contenteditable；IME 组合期间的 Enter/Esc 不提交/不取消
 //   · text / header / footer / caption：单行，Enter 提交、Esc 取消
 //   · refs：多行（plaintext-only），Ctrl+Enter 或失焦提交、Esc 取消
-// - 选中态：单击高亮，Delete/Backspace 删除（编辑态下不触发）
+// - 选中态：.selected（全部选中）+ .primary（主选中，挂 8 手柄）；多选显示虚线包围框
+// - 渲染后由编辑器 refreshSelection() 重新贴回选中态（canvas onAfterRender 调用）
 
 import { applyRect } from './render/blocks/text.js';
 import { commitEdit } from './render/blocks/index.js';
+import { BASE_W, BASE_H } from './render/canvas.js';
+
+const HANDLE_DIRS = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+const MIN_SIZE = 0.02;
+const SNAP_PX = 8;
 
 export function createEditor(canvas, hooks = {}) {
   const onDirty = hooks.onDirty || (() => {});
   const onChange = hooks.onChange || (() => {});
   const onSelect = hooks.onSelect || (() => {});
+  const onBeginChange = hooks.onBeginChange || (() => {});
+  const onCancelChange = hooks.onCancelChange || (() => {});
+  const onDblClickBlock = hooks.onDblClickBlock || (() => {});
+  const isSnapEnabled = hooks.isSnapEnabled || (() => true);
 
   const slide = canvas.slide;
-  let selectedId = null;
-  // { id, el, mode: 'move'|'resize', startX, startY, rect0, moved }
-  let drag = null;
   let canvasDoc = null;
-  let notifiedId = null;
+  let selectedIds = [];
+  let primaryId = null;
+  let drag = null;       // { mode, id, startX, startY, ... }
+  let marquee = null;    // { startX, startY, base, active }
+  let marqueeEl = null;
+  let editingId = null;
+  let notifiedKey = null;
 
   function getDoc() { return canvasDoc; }
-  function setDocument(doc) {
-    canvasDoc = doc;
-    selectedId = null;
-    drag = null;
-    notifySelect(null);
-  }
 
-  function notifySelect(id) {
-    if (notifiedId === id) return;
-    notifiedId = id;
-    onSelect(id);
+  function currentBlocks() {
+    const s = canvas.currentSlide();
+    return s ? s.blocks : [];
   }
 
   function findBlock(id) {
-    const doc = getDoc();
-    if (!doc) return null;
-    const s = canvas.currentSlide();
-    if (!s) return null;
-    return s.blocks.find((b) => b.id === id) || null;
+    if (!id) return null;
+    return currentBlocks().find((b) => b.id === id) || null;
   }
 
-  function select(el) {
-    // 清掉旧选中块与它上面的缩放手柄，保证手柄只在当前选中块出现
-    slide.querySelectorAll('.hb-block.selected').forEach((n) => {
-      n.classList.remove('selected');
+  function blockEl(id) {
+    if (!id) return null;
+    const all = slide.querySelectorAll('.hb-block');
+    for (const el of all) if (el.dataset.blockId === id) return el;
+    return null;
+  }
+
+  function notifySelect(force = false) {
+    const key = `${selectedIds.join(',')}|${primaryId || ''}`;
+    if (!force && key === notifiedKey) return;
+    notifiedKey = key;
+    onSelect(selectedIds.length === 1 ? selectedIds[0] : null, selectedIds.slice(), primaryId);
+  }
+
+  // ---------- 选中态 DOM（选中类 / 8 手柄 / 多选包围框） ----------
+  function clearSelectionDom() {
+    slide.querySelectorAll('.hb-block.selected, .hb-block.primary').forEach((n) => {
+      n.classList.remove('selected', 'primary');
       n.querySelectorAll(':scope > .hb-resize').forEach((h) => h.remove());
     });
-    if (el) {
-      el.classList.add('selected');
-      let handle = el.querySelector(':scope > .hb-resize');
-      if (!handle) {
-        handle = document.createElement('span');
-        handle.className = 'hb-resize';
-        handle.title = '拖动缩放';
-        el.appendChild(handle);
-      }
-    }
-    notifySelect(el ? el.dataset.blockId : null);
+    const box = slide.querySelector(':scope > .hb-selection-box');
+    if (box) box.remove();
   }
 
-  /** 通过块 id 选中（新加块/导入图片后调用，让选中态与手柄可见） */
+  function syncSelectionDom() {
+    clearSelectionDom();
+    const valid = new Set(currentBlocks().map((b) => b.id));
+    selectedIds = selectedIds.filter((id) => valid.has(id));
+    if (!selectedIds.includes(primaryId)) primaryId = selectedIds[selectedIds.length - 1] || null;
+    if (!selectedIds.length) { primaryId = null; return; }
+
+    for (const id of selectedIds) {
+      const el = blockEl(id);
+      if (el) el.classList.add('selected');
+    }
+    if (primaryId) {
+      const pel = blockEl(primaryId);
+      if (pel) {
+        pel.classList.add('primary');
+        for (const dir of HANDLE_DIRS) {
+          const h = document.createElement('span');
+          h.className = 'hb-resize';
+          h.dataset.dir = dir;
+          h.title = '拖动缩放';
+          pel.appendChild(h);
+        }
+      }
+    }
+    if (selectedIds.length > 1) {
+      const rects = selectedIds.map((id) => findBlock(id)?.rect).filter(Boolean);
+      if (rects.length > 1) {
+        const box = document.createElement('div');
+        box.className = 'hb-selection-box';
+        const l = Math.min(...rects.map((r) => r.x));
+        const t = Math.min(...rects.map((r) => r.y));
+        const r = Math.max(...rects.map((q) => q.x + q.w));
+        const b = Math.max(...rects.map((q) => q.y + q.h));
+        box.style.left = `${l * 100}%`;
+        box.style.top = `${t * 100}%`;
+        box.style.width = `${(r - l) * 100}%`;
+        box.style.height = `${(b - t) * 100}%`;
+        slide.appendChild(box);
+      }
+    }
+  }
+
+  /** canvas.render 之后把选中态重新贴回新 DOM（由 onAfterRender 调用） */
+  function refreshSelection() {
+    syncSelectionDom();
+    notifySelect(true);
+  }
+
+  function setDocument(doc) {
+    canvasDoc = doc;
+    selectedIds = [];
+    primaryId = null;
+    drag = null;
+    marquee = null;
+    editingId = null;
+    removeMarqueeEl();
+    notifiedKey = null;
+    notifySelect(true);
+  }
+
+  function clearOverlays() {
+    slide.querySelectorAll(':scope > .hb-guide').forEach((n) => n.remove());
+    removeMarqueeEl();
+  }
+
+  // ---------- 选择 API ----------
   function selectBlock(id) {
-    const el = Array.from(slide.querySelectorAll('.hb-block'))
-      .find((n) => n.dataset.blockId === id);
-    if (!el) return false;
-    selectedId = id;
-    select(el);
+    if (!findBlock(id)) return false;
+    selectedIds = [id];
+    primaryId = id;
+    syncSelectionDom();
+    notifySelect(true);
     return true;
   }
 
+  function selectMany(ids) {
+    const valid = new Set(currentBlocks().map((b) => b.id));
+    const next = [];
+    for (const id of ids || []) if (valid.has(id) && !next.includes(id)) next.push(id);
+    selectedIds = next;
+    primaryId = next[next.length - 1] || null;
+    syncSelectionDom();
+    notifySelect(true);
+    return selectedIds.length > 0;
+  }
+
+  function clearSelection() {
+    if (!selectedIds.length) return;
+    selectedIds = [];
+    primaryId = null;
+    syncSelectionDom();
+    notifySelect(true);
+  }
+
+  function selectAll() {
+    return selectMany(currentBlocks().map((b) => b.id));
+  }
+
+  function getSelectedIds() { return selectedIds.slice(); }
+  function getSelectedId() { return selectedIds.length === 1 ? selectedIds[0] : null; }
+  function hasSelection() { return selectedIds.length > 0; }
+
+  // ---------- 吸附 ----------
+  function snapTargets(excludeIds) {
+    const xs = [0, 0.5, 1];
+    const ys = [0, 0.5, 1];
+    for (const b of currentBlocks()) {
+      if (excludeIds.has(b.id)) continue;
+      const r = b.rect;
+      xs.push(r.x, r.x + r.w, r.x + r.w / 2);
+      ys.push(r.y, r.y + r.h, r.y + r.h / 2);
+    }
+    return { xs, ys };
+  }
+
+  function snapOne(value, targets, thr) {
+    let best = null;
+    for (const t of targets) {
+      const diff = t - value;
+      if (Math.abs(diff) <= thr && (!best || Math.abs(diff) < Math.abs(best.diff))) best = { diff, at: t };
+    }
+    return best;
+  }
+
+  function computeMoveSnap(dragState, ddx, ddy) {
+    const thrX = SNAP_PX / (BASE_W * canvas.getScale());
+    const thrY = SNAP_PX / (BASE_H * canvas.getScale());
+    const exclude = new Set(dragState.moveIds);
+    const targets = snapTargets(exclude);
+    const rects = dragState.moveIds.map((id) => dragState.rects0[id]);
+    const minX = Math.min(...rects.map((r) => r.x));
+    const maxX = Math.max(...rects.map((r) => r.x + r.w));
+    const minY = Math.min(...rects.map((r) => r.y));
+    const maxY = Math.max(...rects.map((r) => r.y + r.h));
+    const midX = (minX + maxX) / 2;
+    const midY = (minY + maxY) / 2;
+
+    let bx = null, by = null;
+    const candX = [minX + ddx, midX + ddx, maxX + ddx];
+    for (const c of candX) {
+      const s = snapOne(c, targets.xs, thrX);
+      if (s && (!bx || Math.abs(s.diff) < Math.abs(bx.diff))) bx = s;
+    }
+    const candY = [minY + ddy, midY + ddy, maxY + ddy];
+    for (const c of candY) {
+      const s = snapOne(c, targets.ys, thrY);
+      if (s && (!by || Math.abs(s.diff) < Math.abs(by.diff))) by = s;
+    }
+    const guides = [];
+    if (bx) guides.push({ axis: 'v', at: bx.at });
+    if (by) guides.push({ axis: 'h', at: by.at });
+    return {
+      ddx: ddx + (bx ? bx.diff : 0),
+      ddy: ddy + (by ? by.diff : 0),
+      guides,
+    };
+  }
+
+  function showGuides(guides) {
+    slide.querySelectorAll(':scope > .hb-guide').forEach((n) => n.remove());
+    for (const g of guides || []) {
+      const d = document.createElement('div');
+      d.className = `hb-guide ${g.axis === 'v' ? 'v' : 'h'}`;
+      if (g.axis === 'v') d.style.left = `${g.at * 100}%`;
+      else d.style.top = `${g.at * 100}%`;
+      slide.appendChild(d);
+    }
+  }
+
+  // ---------- 指针交互 ----------
   function onPointerDown(e) {
     if (e.button !== 0) return;
+    if (marquee) { marquee = null; removeMarqueeEl(); }
+    const handle = e.target.closest('.hb-resize');
     const el = e.target.closest('.hb-block');
-    if (!el) { selectedId = null; select(null); return; }
 
-    const id = el.dataset.blockId;
-    const block = findBlock(id);
-    if (!block) return;
+    // 1) 缩放手柄（只挂在主选中块上）
+    if (handle && el) {
+      const id = el.dataset.blockId;
+      const block = findBlock(id);
+      if (!block || block.locked) return;
+      if (!selectedIds.includes(id)) { selectedIds = [id]; primaryId = id; }
+      syncSelectionDom();
+      notifySelect();
+      onBeginChange();
+      drag = {
+        mode: 'resize', dir: handle.dataset.dir || 'se', id, el,
+        startX: e.clientX, startY: e.clientY, rect0: { ...block.rect }, moved: false,
+      };
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
 
-    // 1) 缩放手柄
-    if (e.target.closest('.hb-resize')) {
-      selectedId = id;
-      select(el);
-      drag = { id, el, mode: 'resize', startX: e.clientX, startY: e.clientY, rect0: { ...block.rect }, moved: false };
+    // 2) 块上
+    if (el) {
+      const id = el.dataset.blockId;
+      const block = findBlock(id);
+      if (!block) return;
+
+      // 已进入就地编辑：不拖拽，只更新主选中
+      const inner = el.querySelector('.hb-text-inner');
+      if (inner && inner.isContentEditable) {
+        if (!selectedIds.includes(id)) { selectedIds = [id]; primaryId = id; syncSelectionDom(); notifySelect(); }
+        return;
+      }
+
+      // Shift+单击：加选 / 减选
+      if (e.shiftKey) {
+        if (selectedIds.includes(id)) {
+          selectedIds = selectedIds.filter((x) => x !== id);
+          if (primaryId === id) primaryId = selectedIds[selectedIds.length - 1] || null;
+        } else {
+          selectedIds.push(id);
+          primaryId = id;
+        }
+        syncSelectionDom();
+        notifySelect();
+        e.preventDefault();
+        return;
+      }
+
+      if (!selectedIds.includes(id)) {
+        selectedIds = [id];
+        primaryId = id;
+      } else {
+        primaryId = id; // 在多选中点击已选块：变为该块主选中（保留多选，整体移动）
+      }
+      syncSelectionDom();
+      notifySelect();
+
+      if (block.locked) return; // 锁定块可选中查看属性，但不可拖动
+
+      onBeginChange();
+      const moveIds = selectedIds.filter((sid) => {
+        const b = findBlock(sid);
+        return b && !b.locked;
+      });
+      const rects0 = {};
+      for (const sid of moveIds) rects0[sid] = { ...findBlock(sid).rect };
+      drag = {
+        mode: 'move', id, el, startX: e.clientX, startY: e.clientY,
+        rects0, moveIds, moved: false,
+      };
       try { el.setPointerCapture(e.pointerId); } catch (_) {}
       e.preventDefault();
       return;
     }
 
-    // 2) 已进入文本编辑态则不拖拽，让光标正常定位
-    const inner = el.querySelector('.hb-text-inner');
-    if (inner && inner.isContentEditable) {
-      selectedId = id;
-      select(el);
-      return;
+    // 3) 空白：框选
+    if (!e.shiftKey && selectedIds.length) {
+      selectedIds = [];
+      primaryId = null;
+      syncSelectionDom();
+      notifySelect();
     }
-
-    selectedId = id;
-    select(el);
-    drag = { id, el, mode: 'move', startX: e.clientX, startY: e.clientY, rect0: { ...block.rect }, moved: false };
-    try { el.setPointerCapture(e.pointerId); } catch (_) {}
+    marquee = { startX: e.clientX, startY: e.clientY, base: e.shiftKey ? selectedIds.slice() : [], active: false };
+    try { slide.setPointerCapture(e.pointerId); } catch (_) {}
     e.preventDefault();
   }
   slide.addEventListener('pointerdown', onPointerDown);
 
+  function removeMarqueeEl() {
+    if (marqueeEl) { marqueeEl.remove(); marqueeEl = null; }
+  }
+
+  function updateMarqueeVisual(e) {
+    const r = slide.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const x1 = Math.min(marquee.startX, e.clientX);
+    const x2 = Math.max(marquee.startX, e.clientX);
+    const y1 = Math.min(marquee.startY, e.clientY);
+    const y2 = Math.max(marquee.startY, e.clientY);
+    if (!marqueeEl) {
+      marqueeEl = document.createElement('div');
+      marqueeEl.className = 'hb-marquee';
+      slide.appendChild(marqueeEl);
+    }
+    marqueeEl.style.left = `${((x1 - r.left) / r.width) * 100}%`;
+    marqueeEl.style.top = `${((y1 - r.top) / r.height) * 100}%`;
+    marqueeEl.style.width = `${((x2 - x1) / r.width) * 100}%`;
+    marqueeEl.style.height = `${((y2 - y1) / r.height) * 100}%`;
+  }
+
+  function resizeRect(r0, dir, ddx, ddy, shiftKey, snapOn) {
+    let l = r0.x, t = r0.y, r = r0.x + r0.w, b = r0.y + r0.h;
+    if (dir.includes('e')) r += ddx;
+    if (dir.includes('w')) l += ddx;
+    if (dir.includes('s')) b += ddy;
+    if (dir.includes('n')) t += ddy;
+
+    if (shiftKey && dir.length === 2) {
+      const ratio = r0.w / r0.h;
+      let w = r - l, h = b - t;
+      if (Math.abs(w) / Math.max(1e-6, Math.abs(h)) > ratio) h = w / ratio; else w = h * ratio;
+      if (dir.includes('w')) l = r - w; else r = l + w;
+      if (dir.includes('n')) t = b - h; else b = t + h;
+    }
+
+    const guides = [];
+    if (snapOn) {
+      const thrX = SNAP_PX / (BASE_W * canvas.getScale());
+      const thrY = SNAP_PX / (BASE_H * canvas.getScale());
+      const targets = snapTargets(new Set([drag.id]));
+      if (dir.includes('e')) { const s = snapOne(r, targets.xs, thrX); if (s) { r += s.diff; guides.push({ axis: 'v', at: s.at }); } }
+      if (dir.includes('w')) { const s = snapOne(l, targets.xs, thrX); if (s) { l += s.diff; guides.push({ axis: 'v', at: s.at }); } }
+      if (dir.includes('s')) { const s = snapOne(b, targets.ys, thrY); if (s) { b += s.diff; guides.push({ axis: 'h', at: s.at }); } }
+      if (dir.includes('n')) { const s = snapOne(t, targets.ys, thrY); if (s) { t += s.diff; guides.push({ axis: 'h', at: s.at }); } }
+    }
+
+    if (r - l < MIN_SIZE) { if (dir.includes('w')) l = r - MIN_SIZE; else r = l + MIN_SIZE; }
+    if (b - t < MIN_SIZE) { if (dir.includes('n')) t = b - MIN_SIZE; else b = t + MIN_SIZE; }
+    return { rect: { x: l, y: t, w: r - l, h: b - t }, guides };
+  }
+
   function onPointerMove(e) {
+    if (marquee) {
+      if (!marquee.active && Math.abs(e.clientX - marquee.startX) < 3 && Math.abs(e.clientY - marquee.startY) < 3) return;
+      marquee.active = true;
+      updateMarqueeVisual(e);
+      return;
+    }
     if (!drag) return;
     const dxPx = e.clientX - drag.startX;
     const dyPx = e.clientY - drag.startY;
     if (Math.abs(dxPx) < 1 && Math.abs(dyPx) < 1) return;
     const d = canvas.pxToNorm(dxPx, dyPx);
-    const block = findBlock(drag.id);
-    if (!block) return;
-    const r = drag.rect0;
+    const snapOn = isSnapEnabled() && !e.altKey;
+
     if (drag.mode === 'resize') {
-      block.rect = {
-        x: r.x,
-        y: r.y,
-        w: Math.max(0.02, r.w + d.dx),
-        h: Math.max(0.02, r.h + d.dy),
-      };
-    } else {
-      // 不限制边界：允许块被部分或全部拖出画布（配合整体缩放可找回）
-      block.rect = { x: r.x + d.dx, y: r.y + d.dy, w: r.w, h: r.h };
+      const block = findBlock(drag.id);
+      if (!block) return;
+      const res = resizeRect(drag.rect0, drag.dir, d.dx, d.dy, e.shiftKey, snapOn);
+      block.rect = res.rect;
+      const el = blockEl(drag.id);
+      if (el) applyRect(el, block.rect);
+      showGuides(res.guides);
+      updateSelectionBoxOnly();
+      drag.moved = true;
+      onDirty('resize');
+      return;
     }
-    applyRect(drag.el, block.rect);
+
+    // move
+    let ddx = d.dx, ddy = d.dy;
+    if (snapOn) {
+      const snap = computeMoveSnap(drag, ddx, ddy);
+      ddx = snap.ddx; ddy = snap.ddy;
+      showGuides(snap.guides);
+    } else {
+      showGuides([]);
+    }
+    for (const sid of drag.moveIds) {
+      const r0 = drag.rects0[sid];
+      const block = findBlock(sid);
+      if (!block) continue;
+      block.rect = { ...r0, x: r0.x + ddx, y: r0.y + ddy };
+      const el = blockEl(sid);
+      if (el) applyRect(el, block.rect);
+    }
+    updateSelectionBoxOnly();
     drag.moved = true;
-    onDirty(drag.mode);
+    onDirty('move');
   }
   slide.addEventListener('pointermove', onPointerMove);
 
-  function endDrag(e) {
-    if (!drag) return;
-    try { drag.el.releasePointerCapture(e.pointerId); } catch (_) {}
-    if (drag.moved) onChange(drag.mode, drag.id);
-    drag = null;
+  function updateSelectionBoxOnly() {
+    if (selectedIds.length < 2) return;
+    const box = slide.querySelector(':scope > .hb-selection-box');
+    if (!box) return;
+    const rects = selectedIds.map((id) => findBlock(id)?.rect).filter(Boolean);
+    if (rects.length < 2) return;
+    const l = Math.min(...rects.map((r) => r.x));
+    const t = Math.min(...rects.map((r) => r.y));
+    const r = Math.max(...rects.map((q) => q.x + q.w));
+    const b = Math.max(...rects.map((q) => q.y + q.h));
+    box.style.left = `${l * 100}%`;
+    box.style.top = `${t * 100}%`;
+    box.style.width = `${(r - l) * 100}%`;
+    box.style.height = `${(b - t) * 100}%`;
   }
-  slide.addEventListener('pointerup', endDrag);
-  slide.addEventListener('pointercancel', endDrag);
 
-  // ---- 就地编辑（text / header / footer / caption / refs 同一套）----
-  slide.addEventListener('dblclick', (e) => {
-    const el = e.target.closest('.hb-block');
-    if (!el) return;
-    const inner = el.querySelector('.hb-text-inner');
-    if (!inner || inner.isContentEditable) return;
-    const id = el.dataset.blockId;
+  function finishMarquee(e) {
+    const m = marquee;
+    marquee = null;
+    removeMarqueeEl();
+    if (!m || !m.active) return;
+    const r = slide.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const nx1 = (Math.min(m.startX, e.clientX) - r.left) / r.width;
+    const nx2 = (Math.max(m.startX, e.clientX) - r.left) / r.width;
+    const ny1 = (Math.min(m.startY, e.clientY) - r.top) / r.height;
+    const ny2 = (Math.max(m.startY, e.clientY) - r.top) / r.height;
+    const hit = currentBlocks().filter((b) => {
+      const q = b.rect;
+      return q.x < nx2 && q.x + q.w > nx1 && q.y < ny2 && q.y + q.h > ny1;
+    }).map((b) => b.id);
+    const merged = [];
+    for (const id of [...m.base, ...hit]) if (!merged.includes(id)) merged.push(id);
+    if (merged.length) selectMany(merged);
+    else { selectedIds = []; primaryId = null; syncSelectionDom(); notifySelect(true); }
+  }
+
+  function onPointerUp(e) {
+    if (marquee) { finishMarquee(e); return; }
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    try { d.el?.releasePointerCapture?.(e.pointerId); } catch (_) {}
+    clearOverlays();
+    if (d.moved) onChange(d.mode, d.id);
+    else onCancelChange();
+  }
+  slide.addEventListener('pointerup', onPointerUp);
+  slide.addEventListener('pointercancel', onPointerUp);
+
+  // ---------- 就地编辑（IME 保护） ----------
+  function startEditing(id) {
+    const el = blockEl(id);
     const block = findBlock(id);
-    if (!block) return;
-    selectedId = id;
-    select(el);
+    if (!el || !block || block.locked) return false;
+    const inner = el.querySelector('.hb-text-inner');
+    if (!inner || inner.isContentEditable) return false;
+
+    selectedIds = [id];
+    primaryId = id;
+    syncSelectionDom();
+    notifySelect();
+    editingId = id;
+    onBeginChange();
 
     const multiline = block.type === 'refs';
-    const origHTML = inner.innerHTML; // Esc 取消时恢复（模板块里是编译后的展示值）
-    // 页眉/页脚/图题：编辑时显示原始文本（含 {page} 等占位符），防止把展示值写回模型
+    const origHTML = inner.innerHTML;
     if (inner.dataset.raw !== undefined) inner.textContent = inner.dataset.raw;
 
     inner.contentEditable = multiline ? 'plaintext-only' : 'true';
+    inner.spellcheck = false;
     inner.focus();
-    const sel = window.getSelection();
-    const range = document.createRange();
-    range.selectNodeContents(inner);
-    sel.removeAllRanges();
-    sel.addRange(range);
+    const sel = window.getSelection && window.getSelection();
+    if (sel) {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(inner);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } catch (_) {}
+    }
 
+    let composing = false;
     let cancelled = false;
+    let finished = false;
+    const onCompStart = () => { composing = true; };
+    const onCompEnd = () => { composing = false; };
     const onKey = (ev) => {
+      // IME 组合期间（含 keyCode 229）：Enter / Esc 不提交或取消
+      if (composing || ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
+        ev.stopPropagation();
         cancelled = true;
         inner.blur();
         return;
       }
       if (!multiline && ev.key === 'Enter' && !ev.shiftKey) {
         ev.preventDefault();
+        ev.stopPropagation();
         inner.blur();
       } else if (multiline && ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
         ev.preventDefault();
+        ev.stopPropagation();
         inner.blur();
       }
     };
-
     const finish = () => {
-      inner.contentEditable = 'false';
+      if (finished) return;
+      finished = true;
       inner.removeEventListener('blur', finish);
       inner.removeEventListener('keydown', onKey);
+      inner.removeEventListener('compositionstart', onCompStart);
+      inner.removeEventListener('compositionend', onCompEnd);
+      inner.contentEditable = 'false';
+      editingId = null;
       if (cancelled) {
         inner.innerHTML = origHTML;
+        onCancelChange();
         return;
       }
       commitEdit(block, el, canvas.getCtx ? canvas.getCtx() : {});
       onDirty('text');
       onChange('text', id);
     };
-    inner.addEventListener('blur', finish);
+    inner.addEventListener('compositionstart', onCompStart);
+    inner.addEventListener('compositionend', onCompEnd);
     inner.addEventListener('keydown', onKey);
+    inner.addEventListener('blur', finish);
+    return true;
+  }
+
+  slide.addEventListener('dblclick', (e) => {
+    const el = e.target.closest('.hb-block');
+    if (!el) return;
+    const id = el.dataset.blockId;
+    const block = findBlock(id);
+    if (!block) return;
+    const inner = el.querySelector('.hb-text-inner');
+    if (!inner) {
+      onDblClickBlock(block.type, block, el);
+      return;
+    }
+    if (inner.isContentEditable) return;
+    startEditing(id);
   });
 
-  // ---- 删除选中块 ----
+  function editSelected() {
+    const id = primaryId || selectedIds[0];
+    if (!id) return false;
+    return startEditing(id);
+  }
+
+  function editBlock(id) { return startEditing(id); }
+
+  // ---------- 删除 / 微调 ----------
   function deleteSelected() {
-    if (!selectedId) return;
-    const doc = getDoc();
+    if (!selectedIds.length) return false;
     const s = canvas.currentSlide();
-    if (!doc || !s) return;
-    const idx = s.blocks.findIndex((b) => b.id === selectedId);
-    if (idx < 0) return;
-    s.blocks.splice(idx, 1);
-    selectedId = null;
+    if (!s) return false;
+    const removable = new Set(selectedIds.filter((id) => {
+      const b = findBlock(id);
+      return b && !b.locked;
+    }));
+    if (!removable.size) return false;
+    onBeginChange();
+    s.blocks = s.blocks.filter((b) => !removable.has(b.id));
+    selectedIds = [];
+    primaryId = null;
     canvas.render();
-    notifySelect(null);
+    notifySelect(true);
     onDirty('delete');
     onChange('delete', null);
+    return true;
+  }
+
+  /** 方向键微调：按归一化增量移动所有选中未锁定块（历史合并由 app 负责） */
+  function nudgeSelected(dx, dy) {
+    if (!selectedIds.length) return false;
+    let any = false;
+    for (const id of selectedIds) {
+      const b = findBlock(id);
+      if (!b || b.locked) continue;
+      b.rect = { ...b.rect, x: b.rect.x + dx, y: b.rect.y + dy };
+      any = true;
+    }
+    if (!any) return false;
+    syncSelectionDom();
+    onDirty('move');
+    return true;
   }
 
   return {
     setDocument,
-    deleteSelected,
+    refreshSelection,
     selectBlock,
-    getSelectedId: () => selectedId,
+    selectMany,
+    clearSelection,
+    selectAll,
+    getSelectedIds,
+    getSelectedId,
+    hasSelection,
+    editSelected,
+    editBlock,
+    startEditing,
+    deleteSelected,
+    nudgeSelected,
+    isEditing: () => editingId !== null,
   };
 }
