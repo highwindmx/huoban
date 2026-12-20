@@ -3,7 +3,7 @@
 用法：python tools/prepare_bundle.py [--force]
 产物（均已被 .gitignore 忽略，不进仓库，但会随 Tauri 安装包分发）：
   src-tauri/resources/python/     Python 3.13 嵌入式发行版（python.exe + 标准库 zip）
-  src-tauri/resources/sidecar/    main.py + pptx_writer.py
+  src-tauri/resources/sidecar/    main.py + pptx_writer.py + importer.py
   src-tauri/resources/examples/   demo.hb + data/sales.csv
 下载的 zip 缓存在 .cache/，重复执行不重复下载（--force 强制重下）。
 """
@@ -93,7 +93,7 @@ def main() -> None:
     # 2) sidecar 脚本
     sidecar_dir = RES / "sidecar"
     sidecar_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("main.py", "pptx_writer.py"):
+    for name in ("main.py", "pptx_writer.py", "importer.py"):
         shutil.copy2(ROOT / "sidecar" / name, sidecar_dir / name)
 
     # 3) 示例（打包后可一键打开，CSV 路径相对 demo.hb 目录解析）与 4 套内置模板

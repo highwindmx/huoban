@@ -3,6 +3,9 @@
 // U2 文本格式（块级）：content.align（left/center/right）、content.bold、content.color（主题色名或 #RRGGBB）。
 //   style 枚举：h1 标题 / h2 副标题 / body 正文 / note 说明（U2 新增 note）。
 
+import { paintCites, buildCitationIndex } from '../../references.js';
+import { renderRunsInto, serializeRunsFromDom, normalizeRuns, hasRuns, runsToContent } from '../../runs.js';
+
 export const TEXT_COLORS = {
   primary: '#B4372A',
   info: '#2F5DA8',
@@ -33,11 +36,33 @@ export function render(block, ctx) {
 
   const inner = document.createElement('div');
   inner.className = 'hb-text-inner';
-  inner.textContent = c.text ?? '';
   inner.spellcheck = false;
+  const raw = String(c.text ?? '');
+  inner.dataset.raw = raw;
+  if (hasRuns(c)) renderRunsInto(inner, normalizeRuns(c), ctx);
+  else paintCites(inner, raw, ctx?.citeIndex || buildCitationIndex(ctx?.doc));
   applyTextFormat(el, inner, c);
   el.appendChild(inner);
   return el;
+}
+
+/** 提交文本编辑：原始文本（含 [@key]）写回模型，并按当前文献库重绘编译结果（上标/缺失红）。 */
+export function commitEdit(block, el, ctx = {}) {
+  const inner = el.querySelector('.hb-text-inner');
+  if (!inner) return;
+  const rich = hasRuns(block.content) || Boolean(inner.querySelector('.hb-run[data-run-m]'));
+  if (rich) {
+    const runs = serializeRunsFromDom(inner);
+    block.content = runsToContent(block.content, runs);
+    inner.dataset.raw = block.content.text;
+    renderRunsInto(inner, normalizeRuns(block.content), ctx);
+    return;
+  }
+  const raw = inner.textContent ?? '';
+  block.content = block.content || {};
+  block.content.text = raw;
+  inner.dataset.raw = raw;
+  paintCites(inner, raw, ctx?.citeIndex || buildCitationIndex(ctx?.doc));
 }
 
 /** 应用块级文本格式（渲染与格式修改共用） */
@@ -45,6 +70,11 @@ export function applyTextFormat(el, inner, c = {}) {
   const align = c.align === 'center' || c.align === 'right' ? c.align : '';
   inner.style.textAlign = align;
   inner.style.color = resolveTextColor(c.color);
+  inner.style.fontStyle = c.italic === true ? 'italic' : '';
+  const deco = [];
+  if (c.underline === true) deco.push('underline');
+  if (c.strike === true) deco.push('line-through');
+  inner.style.textDecoration = deco.join(' ');
   el.classList.toggle('tb-bold', c.bold === true);
 }
 

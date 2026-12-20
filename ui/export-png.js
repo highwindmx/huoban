@@ -2,6 +2,7 @@
 // 不引入三方依赖；与 PDF 打印视图共用块渲染器与标注层。
 
 import { docThemeVars } from './theme.js';
+import { buildCitationIndex } from './references.js';
 
 let cachedCss = null;
 
@@ -26,11 +27,11 @@ export async function renderSlidePng(doc, dataView, pageIndex, scale, renderBloc
 
   const wrap = document.createElement('div');
   wrap.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
-  wrap.setAttribute('style', `width:1920px;height:1080px;position:relative;overflow:hidden;background:var(--doc-bg,#FFF);${docThemeVars(doc)}`);
+  wrap.setAttribute('style', `width:1920px;height:1080px;position:relative;overflow:hidden;background-color:var(--doc-bg,#FFF);background-image:var(--doc-bg-image,none);background-size:var(--doc-bg-size,auto);background-position:var(--doc-bg-position,center);background-repeat:var(--doc-bg-repeat,no-repeat);${docThemeVars(doc)}`);
   const stage = document.createElement('div');
   stage.className = 'hb-slide';
   stage.setAttribute('style', 'position:relative;width:1920px;height:1080px;overflow:hidden;');
-  const ctx = { slideId: slide.id, pageIndex, total, slide, doc, dataView };
+  const ctx = { slideId: slide.id, pageIndex, total, slide, doc, dataView, citeIndex: buildCitationIndex(doc) };
   for (const b of slide.blocks || []) renderBlock(stage, b, ctx);
   try { renderAnnotations(stage, doc, dataView); } catch (_) { /* 标注失败不阻塞 PNG */ }
   wrap.appendChild(stage);

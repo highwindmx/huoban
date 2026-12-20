@@ -3,6 +3,8 @@
 //   2. http(s):        → 直接引用（离线包慎用）
 //   3. 包内 assets 路径 → 从 document.extras 读字节转 data URL（SVG/PNG/JPG/GIF/WEBP）
 
+import { cropStyle } from './geometry.js';
+
 export function render(block, ctx) {
   const el = document.createElement('div');
   el.className = 'hb-block-image';
@@ -12,6 +14,12 @@ export function render(block, ctx) {
   img.className = 'hb-img';
   img.alt = block.content?.alt || '图片';
   img.draggable = false;
+  const crop = cropStyle(block.content?.crop);
+  if (crop.active) {
+    el.style.overflow = 'hidden';
+    img.style.position = 'absolute';
+    for (const [k, v] of Object.entries(crop.img)) img.style[k] = v;
+  }
   const src = resolveSrc(block.content, ctx.doc);
   if (src) img.src = src;
   else {
@@ -22,6 +30,11 @@ export function render(block, ctx) {
     el.appendChild(tip);
   }
   el.appendChild(img);
+  if (ctx?.cropModeId === block.id) {
+    const overlay = document.createElement('div');
+    overlay.className = 'hb-crop-overlay';
+    el.appendChild(overlay);
+  }
   return el;
 }
 

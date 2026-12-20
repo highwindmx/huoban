@@ -2,6 +2,7 @@ mod appstate;
 mod commands;
 mod doc;
 mod model;
+mod recover;
 mod sidecar;
 mod watcher;
 
@@ -23,6 +24,7 @@ pub fn run() {
             commands::source_import,
             commands::data_refresh_table,
             commands::export_pptx,
+            commands::export_pdf_headless,
             commands::save_files,
             commands::reveal_path,
             commands::display_info,
@@ -30,10 +32,21 @@ pub fn run() {
             commands::presenter_update,
             commands::presenter_close,
             commands::demo_path,
+            commands::set_custom_titlebar,
+            commands::win_minimize,
+            commands::win_toggle_maximize,
+            commands::win_close,
             appstate::app_state_load,
             appstate::app_state_save,
             appstate::recent_load,
             appstate::recent_save,
+            recover::recover_save,
+            recover::recover_list,
+            recover::recover_load,
+            recover::recover_discard,
+            commands::read_refs_file,
+            commands::zotero_local_fetch,
+            commands::import_document,
         ])
         .setup(|_app| {
             // 默认不再自动打开 devtools：启动即开 devtools 会造成首屏明显卡顿。

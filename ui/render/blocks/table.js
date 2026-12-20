@@ -1,6 +1,7 @@
 // U3 表格块渲染：只消费 table-model 产出的统一 table JSON。
 // 三种来源：内置渲染（数据源视图 + 选列/排序/限行）、脚本表格（cache/tables/<id>.json 快照）、静态表。
 import { getTableData, formatCellValue } from '../../table-model.js';
+import { paintCites, buildCitationIndex } from '../../references.js';
 
 export function render(block, ctx) {
   const el = document.createElement('div');
@@ -8,12 +9,13 @@ export function render(block, ctx) {
   const c = block.content || {};
   const doc = ctx?.doc;
 
+  const citeIdxForTable = () => ctx?.citeIndex || buildCitationIndex(ctx?.doc);
   const { table, error } = getTableData(block, doc);
   if (!table) {
     if (c.title) {
       const t = document.createElement('div');
       t.className = 'hb-table-title';
-      t.textContent = c.title;
+      paintCites(t, c.title, citeIdxForTable());
       el.appendChild(t);
     }
     const box = document.createElement('div');
@@ -34,7 +36,7 @@ export function render(block, ctx) {
   if (table.title) {
     const t = document.createElement('div');
     t.className = 'hb-table-title';
-    t.textContent = table.title;
+    paintCites(t, table.title, citeIdxForTable());
     el.appendChild(t);
   }
 
@@ -60,6 +62,13 @@ export function render(block, ctx) {
     tbl.appendChild(thead);
   }
 
+  // V5 W5：静态表 / 内嵌数据表可直接编辑单元格（无排序、未截断、未只读、未绑定脚本）
+  const srcId = block.binding?.source || c.source_id || '';
+  const src = (doc?.sources?.sources || []).find((s) => s.id === srcId);
+  const inlineSrc = Boolean(src && src.type === 'inline');
+  const editable = c.readonly !== true && !block.binding?.script && !c.sort?.column
+    && !(table.total_rows > table.rows.length) && (c.mode === 'static' || inlineSrc);
+
   const tbody = document.createElement('tbody');
   table.rows.forEach((row, ri) => {
     const tr = document.createElement('tr');
@@ -70,6 +79,12 @@ export function render(block, ctx) {
       td.dataset.col = col.key;
       td.dataset.rowIndex = String(ri);
       if (col.type === 'number') td.classList.add('num');
+      if (editable) {
+        td.classList.add('hb-cell-edit');
+        td.contentEditable = 'true';
+        td.spellcheck = false;
+        td.title = '双击编辑';
+      }
       tr.appendChild(td);
     }
     tbody.appendChild(tr);

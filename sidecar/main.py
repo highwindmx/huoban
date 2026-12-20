@@ -10,6 +10,7 @@ JSON-RPC over stdio：从 stdin 逐行读请求，向 stdout 逐行写响应。
   render       - engine=svg-native 纯 Python 出 SVG；engine=python/matplotlib 跑用户脚本
   pipeline     - 单进程 ingest → render（内置或用户脚本）→ data_view
   export_pptx  - 按前端归一化的版面模型生成可编辑 .pptx（纯标准库 OOXML）
+  import_document - 导入 .pptx / .docx 近似还原为 .hb 文档对象 + 降级报告（标准库）
 """
 
 import csv
@@ -25,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from pptx_writer import write_pptx
+from importer import ImporterError, import_docx, import_pptx
 
 RENDER_TIMEOUT = 30  # 秒
 
@@ -56,7 +58,170 @@ def _infer_type(values: list[str]) -> str:
     return "float" if total > 0 and nums == total else "str"
 
 
+def _csv_table(text: str) -> tuple[list, list]:
+    try:
+        reader = csv.reader(text.splitlines())
+        rows_raw = list(reader)
+    except csv.Error as exc:
+        raise SidecarError("PARSE_ERROR", f"CSV 解析失败: {exc}")
+    if not rows_raw:
+        raise SidecarError("PARSE_ERROR", "CSV 为空")
+    header = [str(c) for c in rows_raw[0]]
+    data_rows = [r for r in rows_raw[1:] if any(str(c).strip() for c in r)]
+    width = len(header)
+    norm_rows = [(r + [""] * width)[:width] for r in data_rows]
+    return header, norm_rows
+
+
+def _json_table(text: str) -> tuple[list, list]:
+    """V5 W5：JSON 数组对象（或 {columns, rows} / {data:[...]}）→ 表头 + 行。"""
+    try:
+        obj = json.loads(text)
+    except Exception as exc:
+        raise SidecarError("PARSE_ERROR", f"JSON 解析失败：{exc}")
+    if isinstance(obj, dict):
+        if isinstance(obj.get("columns"), list) and isinstance(obj.get("rows"), list):
+            header = [str(c.get("key") if isinstance(c, dict) else c) for c in obj["columns"]]
+            rows = []
+            for r in obj["rows"]:
+                if isinstance(r, dict):
+                    rows.append([r.get(c, "") for c in header])
+                elif isinstance(r, list):
+                    rows.append((list(r) + [""] * len(header))[:len(header)])
+                else:
+                    raise SidecarError("PARSE_ERROR", "JSON rows 必须是对象数组或二维数组")
+            return header, rows
+        if isinstance(obj.get("data"), list):
+            obj = obj["data"]
+        else:
+            raise SidecarError("PARSE_ERROR", "JSON 需为对象数组，或含 data / columns+rows 的对象")
+    if not isinstance(obj, list):
+        raise SidecarError("PARSE_ERROR", "JSON 顶层需为对象数组")
+    if not obj:
+        raise SidecarError("PARSE_ERROR", "JSON 为空")
+    header = []
+    for r in obj:
+        if not isinstance(r, dict):
+            raise SidecarError("PARSE_ERROR", "JSON 数组元素必须是对象（字段名为列名）")
+        for k in r.keys():
+            if str(k) not in header:
+                header.append(str(k))
+    if not header:
+        raise SidecarError("PARSE_ERROR", "JSON 对象没有字段")
+    rows = []
+    for r in obj:
+        row = []
+        for k in header:
+            v = r.get(k, "")
+            row.append("" if v is None else (v if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)))
+        rows.append(row)
+    return header, rows
+
+
+def _xlsx_table(raw: bytes) -> tuple[list, list]:
+    """V5 W5：xlsx 首表单表纯数据（标准库 zipfile + ElementTree）；含公式/合并单元格时拒绝并提示。"""
+    import io
+    import re
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    def local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw))
+    except zipfile.BadZipFile:
+        raise SidecarError("PARSE_ERROR", "xlsx 不是有效的 Office 压缩包")
+    names = set(zf.namelist())
+    sheet_name = "xl/worksheets/sheet1.xml"
+    if sheet_name not in names:
+        cands = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+        if not cands:
+            raise SidecarError("PARSE_ERROR", "xlsx 中没有工作表")
+        sheet_name = cands[0]
+    sheet_xml = zf.read(sheet_name).decode("utf-8", errors="replace")
+    if "<f>" in sheet_xml or "<f " in sheet_xml or "<mergeCells" in sheet_xml:
+        raise SidecarError("PARSE_ERROR", "xlsx 含公式或合并单元格，暂不支持；请另存为 CSV 后导入")
+
+    shared: list[str] = []
+    if "xl/sharedStrings.xml" in names:
+        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+        for si in root.iter():
+            if local(si.tag) != "si":
+                continue
+            shared.append("".join((t.text or "") for t in si.iter() if local(t.tag) == "t"))
+
+    def col_index(ref: str) -> int:
+        letters = re.match(r"([A-Z]+)", ref or "")
+        if not letters:
+            return -1
+        n = 0
+        for ch in letters.group(1):
+            n = n * 26 + (ord(ch) - 64)
+        return n - 1
+
+    try:
+        root = ET.fromstring(sheet_xml)
+    except ET.ParseError as exc:
+        raise SidecarError("PARSE_ERROR", f"xlsx 工作表解析失败：{exc}")
+    grid: list[list[str]] = []
+    for row_el in root.iter():
+        if local(row_el.tag) != "row":
+            continue
+        cells: dict[int, str] = {}
+        for c in row_el:
+            if local(c.tag) != "c":
+                continue
+            idx = col_index(c.attrib.get("r", ""))
+            if idx < 0:
+                idx = len(cells)
+            t = c.attrib.get("t", "")
+            v_el = next((ch for ch in c if local(ch.tag) == "v"), None)
+            raw_v = (v_el.text or "") if v_el is not None else ""
+            if t == "s":
+                try:
+                    val = shared[int(raw_v)]
+                except (ValueError, IndexError):
+                    val = ""
+            elif t == "inlineStr":
+                val = "".join((x.text or "") for x in c.iter() if local(x.tag) == "t")
+            elif t == "b":
+                val = "TRUE" if raw_v == "1" else "FALSE"
+            else:
+                val = raw_v
+            cells[idx] = str(val)
+        if cells:
+            width = max(cells.keys()) + 1
+            grid.append([cells.get(i, "") for i in range(width)])
+    if not grid:
+        raise SidecarError("PARSE_ERROR", "xlsx 首表单表没有数据")
+    header = grid[0]
+    width = len(header)
+    norm_rows = [(r + [""] * width)[:width] for r in grid[1:] if any(str(c).strip() for c in r)]
+    return header, norm_rows
+
+
 def handle_ingest(params: dict) -> dict:
+    # v0.0.3：内嵌数据表直接提供 cache JSON（已是标准 cache 结构），跳过文件解析。
+    cache_json = params.get("cache_json")
+    if cache_json:
+        try:
+            obj = json.loads(cache_json)
+        except (ValueError, TypeError) as exc:
+            raise SidecarError("PARSE_ERROR", f"内嵌数据表 JSON 无效: {exc}")
+        cols = obj.get("columns") if isinstance(obj, dict) else None
+        rows = obj.get("rows") if isinstance(obj, dict) else None
+        if not isinstance(cols, list) or not isinstance(rows, list):
+            raise SidecarError("PARSE_ERROR", "内嵌数据表缺少 columns/rows")
+        cp = Path(params.get("cache_path") or "cache/ingested.json")
+        cp.parent.mkdir(parents=True, exist_ok=True)
+        cp.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+        return {
+            "schema": obj.get("schema") or [{"name": str(c), "type": "str"} for c in cols],
+            "rows": len(rows),
+            "checksum_sha256": hashlib.sha256(cache_json.encode("utf-8")).hexdigest(),
+            "cache_path": str(cp).replace("\\", "/"),
+        }
     path = params.get("path")
     if not path:
         raise SidecarError("ENOENT_SOURCE", "未提供数据源 path")
@@ -66,26 +231,25 @@ def handle_ingest(params: dict) -> dict:
     encoding = params.get("encoding") or "utf-8-sig"
     try:
         raw = p.read_bytes()
-        text = raw.decode(encoding)
-    except (UnicodeDecodeError, LookupError) as exc:
-        raise SidecarError("PARSE_ERROR", f"读取编码失败: {exc}")
+    except OSError as exc:
+        raise SidecarError("ENOENT_SOURCE", f"读取数据源失败: {exc}")
 
-    try:
-        reader = csv.reader(text.splitlines())
-        rows_raw = list(reader)
-    except csv.Error as exc:
-        raise SidecarError("PARSE_ERROR", f"CSV 解析失败: {exc}")
-    if not rows_raw:
-        raise SidecarError("PARSE_ERROR", "CSV 为空")
-
-    header = rows_raw[0]
-    data_rows = [r for r in rows_raw[1:] if any(c.strip() for c in r)]
-    # 补齐/截断每行到表头宽度
+    suffix = p.suffix.lower()
+    if suffix == ".xlsx":
+        header, norm_rows = _xlsx_table(raw)
+    else:
+        try:
+            text = raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError) as exc:
+            raise SidecarError("PARSE_ERROR", f"读取编码失败: {exc}")
+        if suffix == ".json":
+            header, norm_rows = _json_table(text)
+        else:
+            header, norm_rows = _csv_table(text)
     width = len(header)
-    norm_rows = [(r + [""] * width)[:width] for r in data_rows]
 
     schema = [
-        {"name": header[i], "type": _infer_type([r[i] for r in norm_rows])}
+        {"name": header[i], "type": _infer_type([str(r[i]) for r in norm_rows])}
         for i in range(width)
     ]
     cache_path = params.get("cache_path") or "cache/ingested.json"
@@ -141,62 +305,300 @@ def _fmt_num(v) -> str:
         return str(v)
 
 
-def _svg_bar(labels: list[str], values: list[float], width: int, height: int, title: str) -> str:
-    pad_l, pad_r, pad_t, pad_b = 70, 30, 50, 60
-    cw, ch = width - pad_l - pad_r, height - pad_t - pad_b
-    n = max(len(values), 1)
-    vmax = max(values) if values and max(values) > 0 else 1
-    vmin = min(0, min(values)) if values else 0
-    span = vmax - vmin if vmax > vmin else 1
-    slot = cw / n
-    bw = slot * 0.6
-    zero_y = pad_t + ch - (0 - vmin) / span * ch
+CHART_PALETTE = ["#1F5FBF", "#0E7C86", "#C2410C", "#2E7D32", "#6D4AA6", "#64748B"]
+CHART_FONT = "Microsoft YaHei UI, Segoe UI, sans-serif"
+
+
+def _nice_ticks(lo: float, hi: float, count: int = 5) -> list:
+    import math
+    if not (hi > lo):
+        hi = lo + 1.0
+    raw = (hi - lo) / max(1, count)
+    mag = 10 ** math.floor(math.log10(raw)) if raw > 0 else 1.0
+    step = 10 * mag
+    for m in (1, 2, 2.5, 5, 10):
+        if raw <= m * mag + 1e-12:
+            step = m * mag
+            break
+    start = math.floor(lo / step + 1e-9) * step
+    ticks = []
+    t = start
+    while t <= hi + step * 0.001 and len(ticks) < 40:
+        ticks.append(round(t, 10))
+        t += step
+    if ticks and ticks[-1] < hi - 1e-9:
+        ticks.append(round(ticks[-1] + step, 10))
+    return ticks
+
+
+def _chart_palette(opts: dict) -> list:
+    p = opts.get("palette")
+    if isinstance(p, list):
+        clean = [str(c).strip() for c in p if isinstance(c, str) and c.strip().startswith("#")]
+        if len(clean) >= 2:
+            return clean
+    return CHART_PALETTE
+
+
+def _ref_value(opts: dict):
+    r = opts.get("ref_line")
+    if isinstance(r, dict):
+        r = r.get("value")
+    try:
+        return float(r)
+    except (TypeError, ValueError):
+        return None
+
+
+def _legend_items(x: float, y: float, items: list, colors: list, width: float) -> str:
+    """横向图例（靠右对齐），items 为系列名列表。"""
+    if not items:
+        return ""
+    est = [max(40.0, len(str(t)) * 17 + 34) for t in items]
+    total = sum(est)
+    cx = max(x + 10, x + width - total)
+    parts = []
+    for label, c, w in zip(items, colors, est):
+        parts.append(f'<rect x="{cx:.1f}" y="{y - 14:.1f}" width="18" height="18" rx="3" fill="{_svg_escape(c)}"/>')
+        parts.append(f'<text x="{cx + 26:.1f}" y="{y:.1f}" font-size="18" font-family="{CHART_FONT}" fill="#57606A">{_svg_escape(label)}</text>')
+        cx += w
+    return "".join(parts)
+
+
+def _pie_svg(labels: list, values: list, width: int, height: int, title: str, opts: dict) -> str:
+    import math
+    colors = _chart_palette(opts)
+    total = sum(max(0.0, v) for v in values)
+    cx, cy, r = width * 0.36, height * 0.55, min(width * 0.32, height * 0.36)
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#fff"/>',
-        f'<text x="{width/2}" y="30" font-size="26" font-family="sans-serif" text-anchor="middle" fill="#24292F">{_svg_escape(title)}</text>',
-        f'<line x1="{pad_l}" y1="{zero_y:.1f}" x2="{width-pad_r}" y2="{zero_y:.1f}" stroke="#8C959F"/>',
+        f'<text x="{width / 2:.1f}" y="42" font-size="26" font-family="{CHART_FONT}" text-anchor="middle" fill="#24292F">{_svg_escape(title)}</text>',
     ]
+    if total <= 0:
+        parts.append(f'<text x="{width / 2:.1f}" y="{height / 2:.1f}" font-size="22" font-family="{CHART_FONT}" text-anchor="middle" fill="#57606A">无正值数据</text></svg>')
+        return "".join(parts)
+    show_labels = opts.get("data_labels", True) is not False
+    a0 = -math.pi / 2
     for i, (lab, val) in enumerate(zip(labels, values)):
-        x = pad_l + i * slot + (slot - bw) / 2
-        bar_h = abs(val) / span * ch
-        y = pad_t + ch - (val - vmin) / span * ch if val >= 0 else zero_y
-        color = "#1F6FEB" if val >= 0 else "#CF222E"
-        parts.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" fill="{color}"/>')
-        ty = y - 8 if val >= 0 else y + bar_h + 22
-        parts.append(f'<text x="{x+bw/2:.1f}" y="{ty:.1f}" font-size="18" font-family="sans-serif" text-anchor="middle" fill="#24292F">{_fmt_num(val)}</text>')
-        parts.append(f'<text x="{x+bw/2:.1f}" y="{height-24}" font-size="18" font-family="sans-serif" text-anchor="middle" fill="#57606A">{_svg_escape(lab)}</text>')
+        v = max(0.0, float(val))
+        if v <= 0:
+            continue
+        frac = v / total
+        a1 = a0 + frac * 2 * math.pi
+        color = colors[i % len(colors)]
+        if frac >= 0.9999:
+            parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="{_svg_escape(color)}"/>')
+        else:
+            x0, y0 = cx + r * math.cos(a0), cy + r * math.sin(a0)
+            x1, y1 = cx + r * math.cos(a1), cy + r * math.sin(a1)
+            large = 1 if frac > 0.5 else 0
+            parts.append(f'<path d="M{cx:.1f},{cy:.1f} L{x0:.1f},{y0:.1f} A{r:.1f},{r:.1f} 0 {large} 1 {x1:.1f},{y1:.1f} Z" fill="{_svg_escape(color)}" stroke="#fff" stroke-width="2"/>')
+        if show_labels and frac >= 0.04:
+            am = (a0 + a1) / 2
+            lx, ly = cx + r * 0.64 * math.cos(am), cy + r * 0.64 * math.sin(am)
+            parts.append(f'<text x="{lx:.1f}" y="{ly + 6:.1f}" font-size="18" font-family="{CHART_FONT}" text-anchor="middle" fill="#fff">{frac * 100:.0f}%</text>')
+        a0 = a1
+    # 右侧图例（扇区名称 + 数值）
+    lx0, ly0 = width * 0.68, 140
+    for i, (lab, val) in enumerate(zip(labels, values)):
+        yy = ly0 + i * 34
+        if yy > height - 30:
+            break
+        color = colors[i % len(colors)]
+        parts.append(f'<rect x="{lx0:.1f}" y="{yy - 15:.1f}" width="18" height="18" rx="3" fill="{_svg_escape(color)}"/>')
+        parts.append(f'<text x="{lx0 + 28:.1f}" y="{yy:.1f}" font-size="19" font-family="{CHART_FONT}" fill="#24292F">{_svg_escape(str(lab))} · {_fmt_num(val)}</text>')
     parts.append("</svg>")
     return "".join(parts)
 
 
-def _svg_line(labels: list[str], values: list[float], width: int, height: int, title: str) -> str:
-    pad_l, pad_r, pad_t, pad_b = 70, 30, 50, 60
+def _category_svg(kind: str, labels: list, series: list, width: int, height: int, title: str, opts: dict) -> str:
+    """直角坐标图表：bar / hbar / line / area / stacked-bar / combo。series = [{name, values}]。"""
+    colors = _chart_palette(opts)
+    horizontal = kind == "hbar"
+    stacked = kind == "stacked-bar"
+    is_combo = kind == "combo"
+    pad_l = 100 if horizontal else 96
+    pad_t = 104
+    pad_r = 40
+    pad_b = 84 if not horizontal else 60
     cw, ch = width - pad_l - pad_r, height - pad_t - pad_b
-    n = max(len(values), 1)
-    vmax = max(values) if values else 1
-    vmin = min(values) if values else 0
-    if vmax == vmin:
-        vmax, vmin = vmax + 1, vmin - 1
-    span = vmax - vmin
-    pts = []
-    for i, val in enumerate(values):
-        x = pad_l + (i * cw / max(n - 1, 1))
-        y = pad_t + ch - (val - vmin) / span * ch
-        pts.append((x, y))
+
+    if horizontal:
+        lo0 = min([0.0] + [min(s["values"]) for s in series if s["values"]])
+        hi0 = max([0.0] + [max(s["values"]) for s in series if s["values"]])
+    else:
+        if stacked:
+            pos = [sum(max(0.0, s["values"][i] if i < len(s["values"]) else 0.0) for s in series) for i in range(len(labels))]
+            neg = [sum(min(0.0, s["values"][i] if i < len(s["values"]) else 0.0) for s in series) for i in range(len(labels))]
+            lo0, hi0 = min([0.0] + neg), max([0.0] + pos)
+        else:
+            lo0 = min([0.0] + [min(s["values"]) for s in series if s["values"]])
+            hi0 = max([0.0] + [max(s["values"]) for s in series if s["values"]])
+    ticks = _nice_ticks(lo0, hi0)
+    lo, hi = ticks[0], ticks[-1]
+    span = (hi - lo) or 1.0
+
+    def val_pos(v: float) -> float:
+        if horizontal:
+            return pad_l + cw * (v - lo) / span
+        return pad_t + ch - ch * (v - lo) / span
+
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
         '<rect width="100%" height="100%" fill="#fff"/>',
-        f'<text x="{width/2}" y="30" font-size="26" font-family="sans-serif" text-anchor="middle" fill="#24292F">{_svg_escape(title)}</text>',
-        f'<line x1="{pad_l}" y1="{pad_t+ch}" x2="{width-pad_r}" y2="{pad_t+ch}" stroke="#8C959F"/>',
+        f'<text x="{width / 2:.1f}" y="42" font-size="26" font-family="{CHART_FONT}" text-anchor="middle" fill="#24292F">{_svg_escape(title)}</text>',
     ]
-    if len(pts) > 1:
-        poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-        parts.append(f'<polyline points="{poly}" fill="none" stroke="#1F6FEB" stroke-width="3"/>')
-    for (x, y), lab, val in zip(pts, labels, values):
-        parts.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="#1F6FEB"/>')
-        parts.append(f'<text x="{x:.1f}" y="{height-24}" font-size="18" font-family="sans-serif" text-anchor="middle" fill="#57606A">{_svg_escape(lab)}</text>')
-        parts.append(f'<text x="{x:.1f}" y="{y-14:.1f}" font-size="16" font-family="sans-serif" text-anchor="middle" fill="#24292F">{_fmt_num(val)}</text>')
+    if len(series) > 1 and opts.get("legend") is not False:
+        parts.append(_legend_items(pad_l, 82, [s["name"] for s in series],
+                                   [colors[i % len(colors)] for i in range(len(series))], cw))
+
+    # 网格与刻度
+    grid_on = opts.get("grid", True) is not False
+    for t in ticks:
+        if horizontal:
+            x = val_pos(t)
+            if grid_on and t != lo:
+                parts.append(f'<line x1="{x:.1f}" y1="{pad_t}" x2="{x:.1f}" y2="{pad_t + ch}" stroke="#E5E7EB"/>')
+            parts.append(f'<text x="{x:.1f}" y="{pad_t + ch + 26}" font-size="16" font-family="{CHART_FONT}" text-anchor="middle" fill="#57606A">{_fmt_num(t)}</text>')
+        else:
+            y = val_pos(t)
+            if grid_on and t != lo:
+                parts.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{pad_l + cw}" y2="{y:.1f}" stroke="#E5E7EB"/>')
+            parts.append(f'<text x="{pad_l - 12}" y="{y + 6:.1f}" font-size="16" font-family="{CHART_FONT}" text-anchor="end" fill="#57606A">{_fmt_num(t)}</text>')
+    # 轴
+    if horizontal:
+        parts.append(f'<line x1="{val_pos(0):.1f}" y1="{pad_t}" x2="{val_pos(0):.1f}" y2="{pad_t + ch}" stroke="#8C959F"/>')
+    else:
+        parts.append(f'<line x1="{pad_l}" y1="{val_pos(0):.1f}" x2="{pad_l + cw}" y2="{val_pos(0):.1f}" stroke="#8C959F"/>')
+    if opts.get("axis_x"):
+        if horizontal:
+            parts.append(f'<text x="{pad_l + cw:.1f}" y="{height - 16}" font-size="17" font-family="{CHART_FONT}" text-anchor="end" fill="#57606A">{_svg_escape(str(opts["axis_x"]))}</text>')
+        else:
+            parts.append(f'<text x="{pad_l + cw / 2:.1f}" y="{height - 14}" font-size="17" font-family="{CHART_FONT}" text-anchor="middle" fill="#57606A">{_svg_escape(str(opts["axis_x"]))}</text>')
+    if opts.get("axis_y"):
+        if horizontal:
+            parts.append(f'<text x="18" y="{pad_t - 12}" font-size="17" font-family="{CHART_FONT}" fill="#57606A">{_svg_escape(str(opts["axis_y"]))}</text>')
+        else:
+            parts.append(f'<text x="22" y="{pad_t - 12}" font-size="17" font-family="{CHART_FONT}" fill="#57606A">{_svg_escape(str(opts["axis_y"]))}</text>')
+
+    n = max(len(labels), 1)
+    slot = (ch if horizontal else cw) / n
+    labels_on = True
+    show_vals = opts.get("data_labels") is True
+
+    if kind in ("bar", "stacked-bar", "combo"):
+        bars = [s for s in series] if (kind == "bar" and len(series) > 1) else ([series[-1]] if is_combo else series)
+        if is_combo:
+            bars = [series[0]]
+        gcount = len(bars)
+        for i, lab in enumerate(labels):
+            if not horizontal:
+                parts.append(f'<text x="{pad_l + i * slot + slot / 2:.1f}" y="{height - 46}" font-size="17" font-family="{CHART_FONT}" text-anchor="middle" fill="#57606A">{_svg_escape(str(lab))}</text>')
+            else:
+                parts.append(f'<text x="{pad_l - 12}" y="{pad_t + i * slot + slot / 2 + 6:.1f}" font-size="17" font-family="{CHART_FONT}" text-anchor="end" fill="#57606A">{_svg_escape(str(lab))}</text>')
+            pos_base = 0.0
+            neg_base = 0.0
+            if stacked:
+                for si, s in enumerate(series):
+                    v = float(s["values"][i]) if i < len(s["values"]) else 0.0
+                    if horizontal:
+                        base = pos_base if v >= 0 else neg_base
+                        v0, v1 = base, base + v
+                        x0, x1 = sorted((val_pos(v0), val_pos(v1)))
+                        y = pad_t + i * slot + slot * 0.18
+                        parts.append(f'<rect x="{x0:.1f}" y="{y:.1f}" width="{max(0.5, x1 - x0):.1f}" height="{slot * 0.64:.1f}" fill="{_svg_escape(colors[si % len(colors)])}"/>')
+                        if show_vals and abs(v) > 0:
+                            parts.append(f'<text x="{(x0 + x1) / 2:.1f}" y="{y + slot * 0.42:.1f}" font-size="15" font-family="{CHART_FONT}" text-anchor="middle" fill="#fff">{_fmt_num(v)}</text>')
+                        if v >= 0:
+                            pos_base += v
+                        else:
+                            neg_base += v
+                    else:
+                        base = pos_base if v >= 0 else neg_base
+                        v0, v1 = base, base + v
+                        y0, y1 = sorted((val_pos(v0), val_pos(v1)))
+                        x = pad_l + i * slot + slot * 0.2
+                        parts.append(f'<rect x="{x:.1f}" y="{y0:.1f}" width="{slot * 0.6:.1f}" height="{max(0.5, y1 - y0):.1f}" fill="{_svg_escape(colors[si % len(colors)])}"/>')
+                        if show_vals and abs(v) > 0:
+                            parts.append(f'<text x="{x + slot * 0.3:.1f}" y="{(y0 + y1) / 2 + 6:.1f}" font-size="15" font-family="{CHART_FONT}" text-anchor="middle" fill="#fff">{_fmt_num(v)}</text>')
+                        if v >= 0:
+                            pos_base += v
+                        else:
+                            neg_base += v
+                continue
+            inner = slot * 0.68
+            bw = inner / max(1, gcount)
+            for gi, s in enumerate(bars):
+                si = series.index(s)
+                v = float(s["values"][i]) if i < len(s["values"]) else 0.0
+                color = colors[si % len(colors)]
+                if horizontal:
+                    off = (i * slot + (slot - inner) / 2 + gi * bw)
+                    x0, x1 = sorted((val_pos(0), val_pos(v)))
+                    parts.append(f'<rect x="{x0:.1f}" y="{pad_t + off + bw * 0.12:.1f}" width="{max(0.5, x1 - x0):.1f}" height="{bw * 0.76:.1f}" fill="{_svg_escape(color)}"/>')
+                    if show_vals:
+                        parts.append(f'<text x="{x1 + 6:.1f}" y="{pad_t + off + bw * 0.62:.1f}" font-size="15" font-family="{CHART_FONT}" fill="#24292F">{_fmt_num(v)}</text>')
+                else:
+                    off = pad_l + i * slot + (slot - inner) / 2 + gi * bw
+                    y0, y1 = sorted((val_pos(0), val_pos(v)))
+                    parts.append(f'<rect x="{off:.1f}" y="{y0:.1f}" width="{bw:.1f}" height="{max(0.5, y1 - y0):.1f}" fill="{_svg_escape(color)}"/>')
+                    if show_vals:
+                        parts.append(f'<text x="{off + bw / 2:.1f}" y="{y0 - 7:.1f}" font-size="15" font-family="{CHART_FONT}" text-anchor="middle" fill="#24292F">{_fmt_num(v)}</text>')
+
+    def line_series(s: dict, si: int, fill: bool) -> str:
+        vals = s["values"]
+        color = colors[si % len(colors)]
+        pts = []
+        for i in range(len(labels)):
+            v = float(vals[i]) if i < len(vals) else 0.0
+            if horizontal:
+                x = val_pos(v)
+                y = pad_t + i * slot + slot / 2
+            else:
+                x = pad_l + i * slot + slot / 2
+                y = val_pos(v)
+            pts.append((x, y, v))
+        out = []
+        if fill and len(pts) > 1:
+            base = val_pos(0)
+            if horizontal:
+                poly = f"{base:.1f},{pts[0][1]:.1f} " + " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in pts) + f" {base:.1f},{pts[-1][1]:.1f}"
+            else:
+                poly = f"{pts[0][0]:.1f},{base:.1f} " + " ".join(f"{x:.1f},{y:.1f}" for x, y, _ in pts) + f" {pts[-1][0]:.1f},{base:.1f}"
+            out.append(f'<polygon points="{poly}" fill="{_svg_escape(color)}" fill-opacity="0.22" stroke="none"/>')
+        if len(pts) > 1:
+            out.append(f'<polyline points="{" ".join(f"{x:.1f},{y:.1f}" for x, y, _ in pts)}" fill="none" stroke="{_svg_escape(color)}" stroke-width="3"/>')
+        for (x, y, v) in pts:
+            out.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{_svg_escape(color)}"/>')
+            if show_vals:
+                out.append(f'<text x="{x:.1f}" y="{y - 12:.1f}" font-size="15" font-family="{CHART_FONT}" text-anchor="middle" fill="#24292F">{_fmt_num(v)}</text>')
+        return "".join(out)
+
+    if kind == "line" or kind == "area":
+        for si, s in enumerate(series):
+            parts.append(line_series(s, si, kind == "area"))
+    elif is_combo:
+        for si, s in enumerate(series[1:], start=1):
+            parts.append(line_series(s, si, False))
+
+    # 水平柱图的类别标签
+    if horizontal and kind == "hbar":
+        for i, lab in enumerate(labels):
+            parts.append(f'<text x="{pad_l - 12}" y="{pad_t + i * slot + slot / 2 + 6:.1f}" font-size="17" font-family="{CHART_FONT}" text-anchor="end" fill="#57606A">{_svg_escape(str(lab))}</text>')
+
+    # 参考线
+    rv = _ref_value(opts)
+    if rv is not None and lo <= rv <= hi:
+        if horizontal:
+            x = val_pos(rv)
+            parts.append(f'<line x1="{x:.1f}" y1="{pad_t}" x2="{x:.1f}" y2="{pad_t + ch}" stroke="#CF222E" stroke-width="2" stroke-dasharray="8 6"/>')
+        else:
+            y = val_pos(rv)
+            parts.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{pad_l + cw}" y2="{y:.1f}" stroke="#CF222E" stroke-width="2" stroke-dasharray="8 6"/>')
+            rl = opts.get("ref_line")
+            label = rl.get("label") if isinstance(rl, dict) else ""
+            parts.append(f'<text x="{pad_l + cw - 6:.1f}" y="{y - 8:.1f}" font-size="15" font-family="{CHART_FONT}" text-anchor="end" fill="#CF222E">{_svg_escape(str(label or f"参考线 {_fmt_num(rv)}"))}</text>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -212,26 +614,58 @@ def _render_svg_native(params: dict) -> str:
         raise SidecarError("SCHEMA_MISMATCH", "cache 无数据")
 
     kind = (params.get("chart_type") or "bar").lower()
+    if kind not in ("bar", "hbar", "line", "area", "pie", "stacked-bar", "combo", "scatter", "waterfall"):
+        kind = "bar"
+    if kind in ("scatter", "waterfall"):
+        kind = "bar" if kind == "waterfall" else "line"
     label_col = params.get("label_column") or columns[0]
-    value_col = params.get("value_column") or (columns[1] if len(columns) > 1 else columns[0])
-    if label_col not in columns or value_col not in columns:
-        raise SidecarError("SCHEMA_MISMATCH", f"列不存在: {label_col} / {value_col}")
-    li, vi = columns.index(label_col), columns.index(value_col)
+    vc = params.get("value_columns")
+    cols_wanted = [str(c) for c in vc if str(c) in columns] if isinstance(vc, list) else []
+    if not cols_wanted:
+        v1 = params.get("value_column") or (columns[1] if len(columns) > 1 else columns[0])
+        cols_wanted = [v1]
+    label_col = label_col if label_col in columns else columns[0]
+    cols_wanted = [c for c in cols_wanted if c != label_col]
+    if not cols_wanted or cols_wanted[0] not in columns:
+        cols_wanted = [c for c in columns if c != label_col][:1]
+    if not cols_wanted:
+        raise SidecarError("SCHEMA_MISMATCH", f"列不存在: {label_col} / {params.get('value_column')}")
+    opts = params.get("options") if isinstance(params.get("options"), dict) else {}
 
-    labels, values = [], []
-    for r in rows:
-        labels.append(str(r[li]))
-        try:
-            values.append(float(r[vi]))
-        except (ValueError, TypeError):
-            values.append(0.0)
+    li = columns.index(label_col)
+    labels = [str(r[li]) for r in rows]
+    series = []
+    for col in cols_wanted:
+        vi = columns.index(col)
+        vals = []
+        for r in rows:
+            try:
+                vals.append(float(r[vi]))
+            except (ValueError, TypeError):
+                vals.append(0.0)
+        series.append({"name": col, "values": vals})
+    # 组合图/堆叠柱至少两系列：不足时自动补一个其它数值列
+    if kind in ("combo", "stacked-bar") and len(series) < 2:
+        for col in columns:
+            if col in (label_col, cols_wanted[0]) or col in cols_wanted:
+                continue
+            vi = columns.index(col)
+            vals = []
+            for r in rows:
+                try:
+                    vals.append(float(r[vi]))
+                except (ValueError, TypeError):
+                    continue
+            if len(vals) == len(rows):
+                series.append({"name": col, "values": vals})
+                break
 
     width = int(params.get("width") or 1600)
     height = int(params.get("height") or 900)
-    title = params.get("title") or f"{value_col} by {label_col}"
-    if kind == "line":
-        return _svg_line(labels, values, width, height, title)
-    return _svg_bar(labels, values, width, height, title)
+    title = params.get("title") or f"{cols_wanted[0]} by {label_col}"
+    if kind == "pie":
+        return _pie_svg(labels, series[0]["values"], width, height, title, opts)
+    return _category_svg(kind, labels, series, width, height, title, opts)
 
 
 def _render_matplotlib(params: dict) -> str:
@@ -350,6 +784,7 @@ def handle_pipeline(params: dict) -> dict:
         "path": params.get("path"),
         "encoding": params.get("encoding") or "utf-8-sig",
         "cache_path": params.get("cache_path"),
+        "cache_json": params.get("cache_json"),
     })
     expected = params.get("expect_checksum") or ""
     if params.get("only_if_changed") and expected and ingest.get("checksum_sha256") == expected:
@@ -374,6 +809,8 @@ def handle_pipeline(params: dict) -> dict:
         "chart_type": params.get("chart_type") or "bar",
         "label_column": params.get("label_column"),
         "value_column": params.get("value_column"),
+        "value_columns": params.get("value_columns"),
+        "options": params.get("options"),
         "title": params.get("title") or "",
         "width": params.get("width"),
         "height": params.get("height"),
@@ -403,6 +840,32 @@ def handle_export_pptx(params: dict) -> dict:
         raise SidecarError("EXPORT_ERROR", f"生成 PPTX 失败: {exc}")
 
 
+# ---------- U7 导入 ----------
+
+def handle_import_document(params: dict) -> dict:
+    """PPTX / DOCX → 活板文档对象 + 导入报告（V4 §19）。
+
+    kind = "pptx" | "docx"；返回 {doc: {…, extras_b64}, report}。
+    解析失败 / 超限抛 SidecarError("IMPORT_ERROR", …)，不产生半成品文档。
+    """
+    path = params.get("path")
+    kind = str(params.get("kind") or "").strip().lower()
+    if not path:
+        raise SidecarError("IMPORT_ERROR", "未提供导入文件 path")
+    if kind not in ("pptx", "docx"):
+        raise SidecarError("IMPORT_ERROR", f"不支持的导入类型: {kind or '(空)'}（仅支持 pptx / docx）")
+    try:
+        if kind == "pptx":
+            return import_pptx(str(path))
+        return import_docx(str(path))
+    except ImporterError as exc:
+        raise SidecarError("IMPORT_ERROR", str(exc))
+    except SidecarError:
+        raise
+    except Exception as exc:
+        raise SidecarError("IMPORT_ERROR", f"导入失败: {exc}")
+
+
 # ---------- dispatch ----------
 
 def handle_hello(params: dict) -> dict:
@@ -416,6 +879,7 @@ METHODS = {
     "render": handle_render,
     "pipeline": handle_pipeline,
     "export_pptx": handle_export_pptx,
+    "import_document": handle_import_document,
 }
 
 

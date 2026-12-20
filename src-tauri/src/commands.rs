@@ -215,10 +215,13 @@ pub async fn data_refresh(
     source_id: String,
     script: Option<String>,
     only_if_changed: Option<bool>,
+    chart_options: Option<serde_json::Value>,
+    value_columns: Option<Vec<String>>,
+    inline_cache_json: Option<String>,
 ) -> DataRefreshResult {
     let only_if_changed = only_if_changed.unwrap_or(false);
     let script = script.unwrap_or_default();
-    emit_progress(&app, "start", "正在运行数据管线（解析 CSV → 生成图表 → 整理数据视图）…");
+    emit_progress(&app, "start", "正在运行数据管线（解析数据 → 生成图表 → 整理数据视图）…");
 
     let app_c = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -233,6 +236,9 @@ pub async fn data_refresh(
             &source_id,
             &script,
             only_if_changed,
+            chart_options,
+            value_columns,
+            inline_cache_json,
         )
     })
     .await;
@@ -265,6 +271,9 @@ fn run_pipeline(
     source_id: &str,
     script: &str,
     only_if_changed: bool,
+    chart_options: Option<serde_json::Value>,
+    value_columns: Option<Vec<String>>,
+    inline_cache_json: Option<String>,
 ) -> DataRefreshResult {
     let tmp = std::env::temp_dir().join(format!("huoban_p4_{}", uuid::Uuid::new_v4().simple()));
     if let Err(e) = std::fs::create_dir_all(&tmp) {
@@ -294,6 +303,16 @@ fn run_pipeline(
         "only_if_changed": only_if_changed,
         "expect_checksum": expect_checksum,
     });
+    if let Some(opts) = chart_options {
+        params["options"] = opts;
+    }
+    if let Some(cols) = value_columns {
+        params["value_columns"] = serde_json::json!(cols);
+    }
+    // v0.0.3：内嵌数据表直接传 cache JSON，sidecar 跳过文件 ingest
+    if let Some(cache_json) = inline_cache_json {
+        params["cache_json"] = serde_json::json!(cache_json);
+    }
 
     // P7a：指定了包内脚本（scripts/*.py）则走 Python 脚本引擎；否则用内置 svg-native
     let script_rel = script.trim();
@@ -363,10 +382,18 @@ fn run_pipeline(
         src.last_loaded = now;
         src.watch = true;
     } else {
+        let lower_src = source_path.to_lowercase();
+        let ptype = if lower_src.ends_with(".xlsx") {
+            "xlsx"
+        } else if lower_src.ends_with(".json") {
+            "json"
+        } else {
+            "csv"
+        };
         document.sources.sources.push(model::Source {
             id: source_id.to_string(),
             name: String::new(),
-            source_type: "csv".to_string(),
+            source_type: ptype.to_string(),
             path: source_path.to_string(),
             encoding: "utf-8-sig".to_string(),
             checksum_sha256: checksum,
@@ -513,6 +540,14 @@ pub async fn source_import(
         if sid.is_empty() {
             return SourceImportResult::fail("源 ID 不能为空".to_string());
         }
+        let lower_path = path.to_lowercase();
+        let stype = if lower_path.ends_with(".xlsx") {
+            "xlsx"
+        } else if lower_path.ends_with(".json") {
+            "json"
+        } else {
+            "csv"
+        };
         let tmp = std::env::temp_dir().join(format!("huoban_srcimp_{}", uuid::Uuid::new_v4().simple()));
         if let Err(e) = std::fs::create_dir_all(&tmp) {
             return SourceImportResult::fail(format!("创建临时目录失败: {e}"));
@@ -555,7 +590,7 @@ pub async fn source_import(
             if !name.trim().is_empty() {
                 src.name = name.trim().to_string();
             }
-            src.source_type = "csv".to_string();
+            src.source_type = stype.to_string();
             src.path = path.clone();
             src.encoding = encoding.clone();
             src.checksum_sha256 = checksum;
@@ -566,7 +601,7 @@ pub async fn source_import(
             document.sources.sources.push(model::Source {
                 id: sid.clone(),
                 name: name.trim().to_string(),
-                source_type: "csv".to_string(),
+                source_type: stype.to_string(),
                 path: path.clone(),
                 encoding: encoding.clone(),
                 checksum_sha256: checksum,
@@ -811,6 +846,87 @@ pub async fn export_pptx(
     }
 }
 
+// ---------- W8：无头 PDF 直出（WebView2 PrintToPdf，失败由前端回退 window.print） ----------
+
+/// 调用 WebView2 的 `ICoreWebView2_7::PrintToPdf`，按当前文档的 `@media print` 规则
+/// （仅 `#print-root` 可见）直接写出 PDF 文件。仅 Windows 实现；其他平台返回错误让前端回退。
+#[tauri::command]
+pub async fn export_pdf_headless(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2PrintSettings, ICoreWebView2_7,
+        };
+        use webview2_com::PrintToPdfCompletedHandler;
+        use windows::core::{Interface, HSTRING};
+
+        let target = path.clone();
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let tx_start = tx.clone();
+        window
+            .with_webview(move |webview| {
+                let start = (|| -> Result<(), String> {
+                    let controller = webview.controller();
+                    let core = unsafe { controller.CoreWebView2() }
+                        .map_err(|e| format!("WebView2 未就绪：{e}"))?;
+                    let wv: ICoreWebView2_7 = core
+                        .cast()
+                        .map_err(|e| format!("WebView2 版本不支持 PrintToPdf：{e}"))?;
+                    let tx_done = tx_start.clone();
+                    let handler = PrintToPdfCompletedHandler::create(Box::new(move |hr, ok| {
+                        let r = if hr.is_ok() && ok {
+                            Ok(())
+                        } else {
+                            Err(format!("WebView2 打印失败：{hr:?}"))
+                        };
+                        let _ = tx_done.send(r);
+                        Ok(())
+                    }));
+                    let hpath = HSTRING::from(target.as_str());
+                    unsafe {
+                        wv.PrintToPdf(
+                            &hpath,
+                            None::<&ICoreWebView2PrintSettings>,
+                            &handler,
+                        )
+                    }
+                    .map_err(|e| format!("启动无头打印失败：{e}"))
+                })();
+                if let Err(e) = start {
+                    let _ = tx_start.send(Err(e));
+                }
+            })
+            .map_err(|e| format!("访问窗口失败：{e}"))?;
+
+        match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(())) => {
+                let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if bytes == 0 {
+                    return Err("无头打印完成但未生成文件".into());
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "path": path,
+                    "bytes": bytes,
+                    "engine": "webview2-print-to-pdf",
+                }))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("无头打印超时（60s）".into()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, path);
+        Err("当前平台暂不支持无头 PDF".into())
+    }
+}
+
 // ---------- P8 示例文档 ----------
 
 /// 返回内置示例 demo.hb 的路径（打包后在 resources/examples/，开发期在项目 examples/）。
@@ -975,4 +1091,444 @@ pub fn presenter_close(app: AppHandle) -> serde_json::Value {
         let _ = win.close();
     }
     serde_json::json!({ "ok": true })
+}
+
+// ---------- U6：自绘标题栏开关与窗口控制（仅主窗口） ----------
+
+/// 开启自绘标题栏时去掉系统装饰；关闭时恢复。（可选实验特性，失败由前端回退）
+#[tauri::command]
+pub fn set_custom_titlebar(app: AppHandle, enabled: bool) -> serde_json::Value {
+    use tauri::Manager;
+    let Some(win) = app.get_webview_window("main") else {
+        return serde_json::json!({ "ok": false, "error": "主窗口不存在" });
+    };
+    match win.set_decorations(!enabled) {
+        Ok(()) => serde_json::json!({ "ok": true, "custom": enabled }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("切换标题栏失败: {e}") }),
+    }
+}
+
+#[tauri::command]
+pub fn win_minimize(app: AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    let Some(win) = app.get_webview_window("main") else {
+        return serde_json::json!({ "ok": false, "error": "主窗口不存在" });
+    };
+    match win.minimize() {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+#[tauri::command]
+pub fn win_toggle_maximize(app: AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    let Some(win) = app.get_webview_window("main") else {
+        return serde_json::json!({ "ok": false, "error": "主窗口不存在" });
+    };
+    let maximized = win.is_maximized().unwrap_or(false);
+    let res = if maximized { win.unmaximize() } else { win.maximize() };
+    match res {
+        Ok(()) => serde_json::json!({ "ok": true, "maximized": !maximized }),
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+#[tauri::command]
+pub fn win_close(app: AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    let Some(win) = app.get_webview_window("main") else {
+        return serde_json::json!({ "ok": false, "error": "主窗口不存在" });
+    };
+    match win.close() {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+// ---------- U7a：参考文献文件读取 / Zotero 本机 API（实验） ----------
+
+/// 读取 Better BibTeX 导出的 CSL JSON 文本（≤ 20 MB，去 BOM，返回 mtime 供「同步」判断变化）。
+#[tauri::command]
+pub fn read_refs_file(path: String) -> serde_json::Value {
+    const MAX_BYTES: u64 = 20 * 1024 * 1024;
+    let p = PathBuf::from(&path);
+    let meta = match std::fs::metadata(&p) {
+        Ok(m) => m,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("读取失败：{e}") }),
+    };
+    if meta.len() > MAX_BYTES {
+        return serde_json::json!({
+            "ok": false,
+            "error": format!("文件过大（{} KB，上限 20 MB）", meta.len() / 1024)
+        });
+    }
+    match std::fs::read(&p) {
+        Ok(bytes) => {
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let text = String::from_utf8_lossy(&bytes)
+                .trim_start_matches('\u{feff}')
+                .to_string();
+            serde_json::json!({
+                "ok": true,
+                "path": path,
+                "text": text,
+                "size": bytes.len(),
+                "mtime_ms": mtime_ms
+            })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("读取失败：{e}") }),
+    }
+}
+
+fn zotero_type_map(t: &str) -> &'static str {
+    match t {
+        "journalArticle" => "article-journal",
+        "magazineArticle" => "article-magazine",
+        "newspaperArticle" => "article-newspaper",
+        "book" => "book",
+        "bookSection" => "chapter",
+        "conferencePaper" => "paper-conference",
+        "thesis" => "thesis",
+        "report" => "report",
+        "webpage" | "blogPost" | "forumPost" => "webpage",
+        "preprint" => "preprint",
+        "patent" => "patent",
+        "manuscript" => "manuscript",
+        _ => "document",
+    }
+}
+
+fn parse_date_parts(s: &str) -> Option<serde_json::Value> {
+    let mut nums: Vec<i64> = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if let Ok(n) = cur.parse::<i64>() {
+                nums.push(n);
+            }
+            cur.clear();
+            if nums.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if !cur.is_empty() {
+        if let Ok(n) = cur.parse::<i64>() {
+            nums.push(n);
+        }
+    }
+    if nums.is_empty() {
+        return None;
+    }
+    // 优先取 4 位年份（比如 "May 2020" 只有 2020，也兼容 "2020-05-12"）
+    let year_idx = nums.iter().position(|n| *n >= 1000 && *n <= 9999).unwrap_or(0);
+    let mut parts = vec![nums[year_idx]];
+    for n in nums.iter().skip(year_idx + 1).take(2) {
+        parts.push(*n);
+    }
+    Some(serde_json::json!({ "date-parts": [parts] }))
+}
+
+/// Zotero 7 本机只读 API 单项 → CSL-JSON 最小字段映射（跳过附件/笔记/批注）。
+pub fn map_zotero_item(v: &serde_json::Value) -> Option<serde_json::Value> {
+    let data = v.get("data")?;
+    let item_type = data.get("itemType").and_then(|x| x.as_str()).unwrap_or("");
+    if matches!(item_type, "attachment" | "note" | "annotation") {
+        return None;
+    }
+    let title = data.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if title.is_empty() {
+        return None;
+    }
+    let key = data
+        .get("key")
+        .or_else(|| v.get("key"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if key.is_empty() {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    let citation_key = data
+        .get("citationKey")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(key);
+    out.insert("id".into(), serde_json::json!(key));
+    out.insert("citation-key".into(), serde_json::json!(citation_key));
+    out.insert("type".into(), serde_json::json!(zotero_type_map(item_type)));
+    out.insert("title".into(), serde_json::json!(title));
+
+    // creators → author（优先 author，否则全部）
+    if let Some(creators) = data.get("creators").and_then(|x| x.as_array()) {
+        let pick = |only_author: bool| -> Vec<serde_json::Value> {
+            creators
+                .iter()
+                .filter(|c| !only_author || c.get("creatorType").and_then(|x| x.as_str()) == Some("author"))
+                .filter_map(|c| {
+                    let name = c.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    if !name.is_empty() {
+                        return Some(serde_json::json!({ "literal": name }));
+                    }
+                    let family = c.get("lastName").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    let given = c.get("firstName").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    if family.is_empty() && given.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::json!({ "family": family, "given": given }))
+                    }
+                })
+                .collect()
+        };
+        let authors = pick(true);
+        let list = if authors.is_empty() { pick(false) } else { authors };
+        if !list.is_empty() {
+            out.insert("author".into(), serde_json::Value::Array(list));
+        }
+    }
+    if let Some(date) = data.get("date").and_then(|x| x.as_str()) {
+        if let Some(issued) = parse_date_parts(date) {
+            out.insert("issued".into(), issued);
+        }
+    }
+    let copy = |from: &str, to: &str, out: &mut serde_json::Map<String, serde_json::Value>| {
+        if let Some(s) = data.get(from).and_then(|x| x.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            out.insert(to.to_string(), serde_json::json!(s));
+        }
+    };
+    copy("publicationTitle", "container-title", &mut out);
+    copy("volume", "volume", &mut out);
+    copy("issue", "issue", &mut out);
+    copy("pages", "page", &mut out);
+    copy("DOI", "DOI", &mut out);
+    copy("publisher", "publisher", &mut out);
+    copy("place", "publisher-place", &mut out);
+    copy("university", "publisher", &mut out);
+    copy("reportNumber", "number", &mut out);
+    copy("url", "URL", &mut out);
+    copy("proceedingsTitle", "container-title", &mut out);
+    copy("reponame", "archive", &mut out);
+    Some(serde_json::Value::Object(out))
+}
+
+fn decode_chunked_bytes(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = body;
+    loop {
+        let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") else { break };
+        let size_line = String::from_utf8_lossy(&rest[..pos]);
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        let start = pos + 2;
+        if rest.len() < start + size {
+            break;
+        }
+        out.extend_from_slice(&rest[start..start + size]);
+        let after = &rest[start + size..];
+        rest = if after.starts_with(b"\r\n") { &after[2..] } else { after };
+    }
+    out
+}
+
+fn http_get_loopback(port: u16, path: &str) -> Result<(u16, String), String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .map_err(|e| format!("无法连接 127.0.0.1:{port}：{e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+    let req = format!(
+        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("发送请求失败：{e}"))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取响应失败：{e}"))?;
+    let Some(split) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("响应格式无效：缺少头部结束行".to_string());
+    };
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let body = &buf[split + 4..];
+    let body_bytes = if chunked { decode_chunked_bytes(body) } else { body.to_vec() };
+    Ok((status, String::from_utf8_lossy(&body_bytes).to_string()))
+}
+
+/// U7a 档 2（实验性）：从 Zotero 7 本机只读 API 分页拉取（127.0.0.1:23119），最小字段映射。
+/// 失败由前端回退到 Better BibTeX 导出文件。
+#[tauri::command]
+pub fn zotero_local_fetch() -> serde_json::Value {
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    let mut start = 0usize;
+    for _page in 0..10 {
+        let path = format!("/api/users/0/items?limit=100&start={start}");
+        let (status, body) = match http_get_loopback(23119, &path) {
+            Ok(v) => v,
+            Err(e) => {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": format!("{e}（需在 Zotero 7 设置→高级 中允许本机 API）")
+                })
+            }
+        };
+        if status != 200 {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("Zotero 本机 API 返回 HTTP {status}（请确认 Zotero 7 已启动并允许本机 API）")
+            });
+        }
+        let arr: Vec<serde_json::Value> = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return serde_json::json!({ "ok": false, "error": format!("解析 Zotero 响应失败：{e}") })
+            }
+        };
+        let got = arr.len();
+        for it in arr {
+            if let Some(mapped) = map_zotero_item(&it) {
+                all.push(mapped);
+            }
+        }
+        if got < 100 {
+            break;
+        }
+        start += 100;
+    }
+    serde_json::json!({ "ok": true, "items": all, "total": all.len() })
+}
+
+// ---------- U7b/U7c：文档导入（sidecar 近似还原 + 降级报告） ----------
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in s.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+/// 把 sidecar 返回的 doc.extras_b64（{name: base64}）转成前端约定 extras（{name: byte[]}）。
+pub fn convert_import_doc(mut doc: serde_json::Value) -> serde_json::Value {
+    let map_opt = doc.get("extras_b64").and_then(|x| x.as_object()).cloned();
+    if let Some(map) = map_opt {
+        let mut extras = serde_json::Map::new();
+        for (name, b64) in map {
+            let bytes = b64.as_str().map(base64_decode).unwrap_or_default();
+            let arr: Vec<serde_json::Value> = bytes.into_iter().map(|b| serde_json::Value::from(b as u64)).collect();
+            extras.insert(name, serde_json::Value::Array(arr));
+        }
+        if let Some(obj) = doc.as_object_mut() {
+            obj.remove("extras_b64");
+            obj.entry("extras").or_insert(serde_json::Value::Object(extras));
+        }
+    }
+    doc
+}
+
+/// 导入 PPTX / DOCX（kind: "pptx" | "docx"）：Rust 调 sidecar importer，返回新文档对象 + 降级报告。
+#[tauri::command]
+pub async fn import_document(path: String, kind: String) -> serde_json::Value {
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let params = serde_json::json!({ "path": path, "kind": kind });
+        sidecar::call("import_document", params)
+    })
+    .await;
+    match result {
+        Ok(Ok(v)) => {
+            let doc = convert_import_doc(v.get("doc").cloned().unwrap_or(serde_json::Value::Null));
+            serde_json::json!({
+                "ok": true,
+                "document": doc,
+                "report": v.get("report").cloned().unwrap_or(serde_json::Value::Null)
+            })
+        }
+        Ok(Err(e)) => serde_json::json!({ "ok": false, "error": e }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("导入线程失败：{e}") }),
+    }
+}
+
+#[cfg(test)]
+mod u7_tests {
+    use super::*;
+
+    #[test]
+    fn base64_decode_roundtrip_bytes() {
+        assert_eq!(base64_decode("aGVsbG8="), b"hello");
+        assert_eq!(base64_decode("AAEC/w=="), vec![0u8, 1, 2, 255]);
+    }
+
+    #[test]
+    fn zotero_item_maps_minimal_fields_and_skips_attachments() {
+        let att = serde_json::json!({ "key": "A1", "data": { "key": "A1", "itemType": "attachment", "title": "PDF" } });
+        assert!(map_zotero_item(&att).is_none());
+        let item = serde_json::json!({
+            "key": "ABCD1234",
+            "data": {
+                "key": "ABCD1234", "citationKey": "smith2020kras", "itemType": "journalArticle",
+                "title": "KRAS G12C inhibition", "date": "2020-05-12",
+                "creators": [
+                    { "creatorType": "author", "lastName": "Smith", "firstName": "John" },
+                    { "creatorType": "editor", "lastName": "Ed", "firstName": "Itor" }
+                ],
+                "publicationTitle": "J Thorac Oncol", "volume": "15", "issue": "5", "pages": "712-724",
+                "DOI": "10.1016/j.jtho.2020.01.001"
+            }
+        });
+        let m = map_zotero_item(&item).unwrap();
+        assert_eq!(m["id"], "ABCD1234");
+        assert_eq!(m["citation-key"], "smith2020kras");
+        assert_eq!(m["type"], "article-journal");
+        assert_eq!(m["issued"]["date-parts"][0][0], 2020);
+        assert_eq!(m["issued"]["date-parts"][0][1], 5);
+        assert_eq!(m["author"].as_array().unwrap().len(), 1);
+        assert_eq!(m["author"][0]["family"], "Smith");
+        assert_eq!(m["container-title"], "J Thorac Oncol");
+        assert_eq!(m["page"], "712-724");
+    }
+
+    #[test]
+    fn import_doc_converts_extras_b64_to_byte_arrays() {
+        let doc = serde_json::json!({ "manifest": { "title": "导入" }, "extras_b64": { "assets/import_1.png": "aGVsbG8=" } });
+        let out = convert_import_doc(doc);
+        assert!(out.get("extras_b64").is_none());
+        assert_eq!(out["extras"]["assets/import_1.png"], serde_json::json!([104, 101, 108, 108, 111]));
+    }
 }

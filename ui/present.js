@@ -5,6 +5,8 @@
 
 import { renderBlock as defaultRenderBlock } from './render/blocks/index.js';
 import { renderAnnotations as defaultRenderAnnotations } from './render/annotation.js';
+import { buildCitationIndex } from './references.js';
+import { pageSizeOf, visibleIndexes, nextVisible, resolveLink, animationPlan } from './deck.js';
 
 function fmtTime(sec) {
   const s = Math.max(0, Math.floor(sec));
@@ -39,6 +41,12 @@ export function createPresenter(opts = {}) {
   let ticker = null;
   let speakerActive = false;
   let unlistenCommands = null;
+  // V5 W6/W7：动画步骤、自动换片、排练计时、访问历史
+  let animCtx = null;
+  let animAutoTimer = null;
+  let autoTimer = null;
+  let rehearse = null;
+  const navHistory = [];
 
   if (root) {
     root.innerHTML = `
@@ -74,17 +82,141 @@ export function createPresenter(opts = {}) {
     if (!v || !st) return;
     const w = v.clientWidth || window.innerWidth || 1280;
     const h = v.clientHeight || window.innerHeight || 720;
-    const s = Math.min(w / 1920, h / 1080);
+    const ps = pageSizeOf(getDoc());
+    const s = Math.min(w / ps.width_px, h / ps.height_px);
     st.style.transform = `translate(-50%, -50%) scale(${s})`;
   }
 
   function slideMarkup(slide, pageIndex, total, doc) {
     const el = document.createElement('div');
     el.className = 'hb-slide';
-    const ctx = { slideId: slide.id, pageIndex, total, slide, doc };
-    for (const b of slide.blocks || []) renderBlock(el, b, ctx);
+    const ctx = { slideId: slide.id, pageIndex, total, slide, doc, citeIndex: buildCitationIndex(doc) };
+    for (const b of slide.blocks || []) {
+      if (b.hidden === true) continue;
+      renderBlock(el, b, ctx);
+    }
     try { renderAnnotations(el, doc, getDataView()); } catch (_) { /* 标注异常不影响演示 */ }
     return el.innerHTML;
+  }
+
+  function animBlockEl(id) {
+    const target = slideEl();
+    if (!target) return null;
+    return Array.from(target.querySelectorAll('[data-block-id]')).find((n) => n.dataset.blockId === id) || null;
+  }
+
+  function playAnim(el, anim) {
+    if (!el) return;
+    el.style.setProperty('--anim-dur', `${anim.durationMs}ms`);
+    el.style.setProperty('--anim-delay', `${anim.delayMs}ms`);
+    el.classList.remove('anim-pending');
+    el.classList.add('anim-run', `anim-${anim.type}`);
+  }
+
+  function applyAnimations(slide) {
+    clearTimeout(animAutoTimer);
+    animCtx = null;
+    const plan = animationPlan(slide);
+    for (const item of plan.auto.concat(plan.clicks.flat())) {
+      const el = animBlockEl(item.blockId);
+      if (!el) continue;
+      el.classList.add('anim-pending');
+      el.dataset.animType = item.anim.type;
+    }
+    if (plan.clicks.length) animCtx = { pending: plan.clicks.slice() };
+    if (plan.auto.length) {
+      animAutoTimer = setTimeout(() => {
+        if (!open) return;
+        for (const item of plan.auto) playAnim(animBlockEl(item.blockId), item.anim);
+      }, 40);
+    }
+  }
+
+  function playNextClickAnim() {
+    if (!animCtx || !animCtx.pending.length) return false;
+    const group = animCtx.pending.shift();
+    for (const item of group) playAnim(animBlockEl(item.blockId), item.anim);
+    if (!animCtx.pending.length) animCtx = null;
+    return true;
+  }
+
+  function applyTransition(slide) {
+    const target = slideEl();
+    if (!target) return;
+    target.classList.remove('trans-fade', 'trans-push', 'trans-wipe');
+    const tr = slide?.transition || {};
+    if (!tr.type || tr.type === 'none') return;
+    const dur = Math.max(100, Math.min(5000, Number(tr.durationMs) || 350));
+    target.style.setProperty('--trans-dur', `${dur}ms`);
+    void target.offsetWidth;
+    target.classList.add(`trans-${tr.type}`);
+  }
+
+  function scheduleAuto(slide) {
+    clearTimeout(autoTimer);
+    const ms = Number(slide?.transition?.advanceMs) || 0;
+    if (ms > 0 && open) autoTimer = setTimeout(() => { if (open && !paused) advance(); }, ms);
+  }
+
+  function recordRehearsal(slide) {
+    if (!rehearse) return;
+    const now = Date.now();
+    if (rehearse.slideId) {
+      rehearse.times[rehearse.slideId] = (rehearse.times[rehearse.slideId] || 0) + Math.max(0, now - rehearse.startAt);
+    }
+    rehearse.slideId = slide.id;
+    rehearse.startAt = now;
+  }
+
+  function startRehearsal() {
+    rehearse = { startAt: Date.now(), slideId: null, times: {} };
+    if (open) {
+      const s = (getDoc()?.content?.slides || [])[index];
+      rehearse.slideId = s?.id || null;
+    }
+    return true;
+  }
+
+  function stopRehearsal() {
+    if (!rehearse) return { ok: false, times: {} };
+    recordRehearsal({ id: null });
+    const times = { ...rehearse.times };
+    delete times.null;
+    rehearse = null;
+    return { ok: true, times };
+  }
+
+  function getRehearsal() {
+    return rehearse ? { on: true, times: { ...rehearse.times } } : { on: false, times: {} };
+  }
+
+  function openUrl(url) {
+    try {
+      const w = window.open(url, '_blank', 'noopener');
+      if (!w) window.location.href = url;
+    } catch (_) {
+      try { window.location.href = url; } catch (_) { /* ignore */ }
+    }
+  }
+
+  function followLink(type, target) {
+    const doc = getDoc();
+    const res = resolveLink(doc, { type, target }, index);
+    if (!res) { onNotice('链接目标无效', 'warn'); return false; }
+    if (res.kind === 'slide') { navHistory.push(index); index = res.index; renderSlide(); return true; }
+    if (res.kind === 'url') { openUrl(res.target); return true; }
+    if (res.kind === 'action') {
+      if (res.action === 'next') return step(1);
+      if (res.action === 'prev') { prev(); return true; }
+      if (res.action === 'first') { const v = visibleIndexes(doc?.content?.slides || []); if (v.length) { index = v[0]; renderSlide(); } return true; }
+      if (res.action === 'last') { const v = visibleIndexes(doc?.content?.slides || []); if (v.length) { index = v[v.length - 1]; renderSlide(); } return true; }
+      if (res.action === 'back') {
+        const back = navHistory.pop();
+        if (back !== undefined) { index = back; renderSlide(); return true; }
+        return false;
+      }
+    }
+    return false;
   }
 
   function renderSlide() {
@@ -94,28 +226,72 @@ export function createPresenter(opts = {}) {
     if (!slides.length) return;
     index = Math.max(0, Math.min(slides.length - 1, index));
     const slide = slides[index];
+    const ps = pageSizeOf(doc);
     const target = slideEl();
-    if (target) target.innerHTML = slideMarkup(slide, index, slides.length, doc);
+    if (target) {
+      target.style.width = `${ps.width_px}px`;
+      target.style.height = `${ps.height_px}px`;
+      target.innerHTML = slideMarkup(slide, index, slides.length, doc);
+      for (const b of slide.blocks || []) {
+        if (!b || b.hidden === true || !b.content?.link) continue;
+        const el = animBlockEl(b.id);
+        if (el && !el.querySelector('[data-link-type]')) {
+          el.dataset.linkType = b.content.link.type || 'url';
+          el.dataset.linkTarget = b.content.link.target || '';
+          el.classList.add('hb-block-link');
+        }
+      }
+    }
+    const vis = visibleIndexes(slides);
+    const pos = Math.max(0, vis.indexOf(index));
     const pg = root.querySelector('.present-page');
-    if (pg) pg.textContent = `${index + 1} / ${slides.length}`;
+    if (pg) pg.textContent = `${pos + 1} / ${Math.max(1, vis.length)}`;
     const nb = root.querySelector('.pn-body');
     if (nb) {
       nb.textContent = slide.notes ? slide.notes : '（本页无备注）';
       nb.style.fontSize = `${notesSize}px`;
     }
     fit();
+    applyTransition(slide);
+    applyAnimations(slide);
+    scheduleAuto(slide);
+    recordRehearsal(slide);
     wakeHud();
     syncSpeaker();
   }
 
+  function step(dir) {
+    const slides = getDoc()?.content?.slides || [];
+    if (!slides.length) return false;
+    const ni = nextVisible(slides, index, dir, true);
+    if (ni < 0 || ni === index) return false;
+    navHistory.push(index);
+    index = ni;
+    renderSlide();
+    return true;
+  }
+
+  function advance() {
+    if (playNextClickAnim()) return true;
+    return step(1);
+  }
+
+  function next() { return advance(); }
+  function prev() { return step(-1); }
+
   function go(i) {
     const slides = getDoc()?.content?.slides || [];
     if (!slides.length) return;
-    index = ((i % slides.length) + slides.length) % slides.length;
+    const n = slides.length;
+    let target = ((Math.trunc(Number(i)) || 0) % n + n) % n;
+    if (slides[target]?.hidden === true) {
+      const v = nextVisible(slides, target - 1, 1, true);
+      if (v >= 0) target = v;
+    }
+    navHistory.push(index);
+    index = target;
     renderSlide();
   }
-  function next() { go(index + 1); }
-  function prev() { go(index - 1); }
 
   function toggleNotes(force) {
     notesVisible = typeof force === 'boolean' ? force : !notesVisible;
@@ -263,6 +439,13 @@ export function createPresenter(opts = {}) {
   function onRootClick(e) {
     if (!open) return;
     if (e.target.closest('.present-notes, .present-hud, .present-bar, .present-jump')) return;
+    const linkEl = e.target.closest?.('[data-link-type]');
+    if (linkEl) {
+      e.preventDefault();
+      e.stopPropagation();
+      followLink(linkEl.dataset.linkType || 'url', linkEl.dataset.linkTarget || '');
+      return;
+    }
     const w = root.clientWidth || window.innerWidth;
     if (e.clientX < w * 0.33) prev();
     else next();
@@ -281,8 +464,14 @@ export function createPresenter(opts = {}) {
     const doc = getDoc();
     if (!doc || !(doc.content?.slides || []).length) return;
     open = true;
+    navHistory.length = 0;
     index = Math.max(0, Number(getStartIndex()) || 0);
     if (request.fromStart) index = 0;
+    if ((doc.content.slides[index]?.hidden === true) || request.fromStart) {
+      const v = nextVisible(doc.content.slides, index - 1, 1, true);
+      if (v >= 0) index = v;
+    }
+    if (rehearse) { rehearse.startAt = Date.now(); rehearse.slideId = null; }
     notesVisible = false;
     elapsed = 0;
     paused = false;
@@ -344,6 +533,10 @@ export function createPresenter(opts = {}) {
     speakerActive = false;
     clearInterval(ticker);
     clearTimeout(hudIdle);
+    clearTimeout(autoTimer);
+    clearTimeout(animAutoTimer);
+    animCtx = null;
+    if (rehearse) recordRehearsal({ id: null });
     cancelJump();
     if (typeof unlistenCommands === 'function') { try { unlistenCommands(); } catch (_) {} }
     unlistenCommands = null;
@@ -380,9 +573,17 @@ export function createPresenter(opts = {}) {
     cancelJump,
     changeNotesSize,
     getIndex: () => index,
+    advance,
+    step,
+    followLink,
+    startRehearsal,
+    stopRehearsal,
+    getRehearsal,
     getState: () => ({
       open, index, total: (getDoc()?.content?.slides || []).length,
       notesVisible, notesSize, elapsed, paused, blank, jumping, speakerActive,
+      animClicks: animCtx ? animCtx.pending.length : 0,
+      transition: (getDoc()?.content?.slides || [])[index]?.transition?.type || '',
     }),
   };
 }

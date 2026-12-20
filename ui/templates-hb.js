@@ -101,7 +101,7 @@ function mkDoc(cfg) {
     manifest: {
       format: 'hb', format_version: 1, doc_id: uid, title: cfg.title,
       canvas: 'slide-16x9', cache_format: 'json',
-      created_at: now, updated_at: now, app_version: '0.0.2',
+      created_at: now, updated_at: now, app_version: '0.0.3',
     },
     content: { slides: cfg.slides },
     annotations: { rules: cfg.rules || [] },

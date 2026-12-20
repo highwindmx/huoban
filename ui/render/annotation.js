@@ -2,6 +2,10 @@
 // 数据刷新后 canvas.render() 重建块 DOM，本层随之重算 —— 标注是规则而非死坐标，天然跟随数据。
 // 坐标映射：与 sidecar svg-native 布局一致（默认 1600×900，边距 70/30/50/60），
 // 再从 SVG 像素换算到块内百分比（考虑 object-fit: contain 的留白）。
+// v0.0.3 扩展：rule.apply ∈ data|text|image（缺省 data，旧包零迁移）。
+//   - data：原 chart/table 数据求值规则（DSL）
+//   - text：match 通配符/正则匹配文字块 content.text → 套用命名样式 class
+//   - image：match 匹配图片块属性（alt/asset/src）→ 施加变换（rotate/flip/scale/fit）
 
 import { parse, evalNode, DslError } from '../dsl/parser.js';
 import { getTableData } from '../table-model.js';
@@ -22,6 +26,7 @@ export function renderAnnotations(slideEl, doc, dataView) {
   if (!slideEl) return result;
   slideEl.querySelectorAll('.hb-annot-layer').forEach((n) => n.remove());
   clearTableMarks(slideEl);
+  clearRichMarks(slideEl); // v0.0.3：清理上轮文字样式 class / 图片变换，避免规则改条件后残留
   if (!doc) return result;
   const hasView = !!dataView && Array.isArray(dataView.rows);
 
@@ -32,27 +37,39 @@ export function renderAnnotations(slideEl, doc, dataView) {
     if (rule.enabled === false) continue; // U3：停用的规则跳过求值
     const block = blocks.get(rule.target);
     if (!block || !block.el) continue; // 目标块不在本页
-    if (block.type !== 'chart' && block.type !== 'table') {
-      result.errors.push({ ruleId: rule.id, message: `目标块 ${rule.target} 类型 ${block.type} 暂不支持标注` });
-      continue;
-    }
-    if (block.type === 'chart' && !hasView) continue;
-    let ast;
-    try {
-      ast = parse(rule.when);
-    } catch (e) {
-      result.errors.push({ ruleId: rule.id, message: `表达式错误：${e.message}` });
-      continue;
-    }
+    const apply = rule.apply || 'data';
     try {
       let applied = 0;
-      if (block.type === 'table') {
+      if (apply === 'text' || apply === 'image') {
+        // 文字 / 图片块规则：match 匹配 → 套样式 / 施加变换
         const pageIdx = doc.content.slides.findIndex((sl) => (sl.blocks || []).some((b) => b.id === rule.target));
         const blockDef = pageIdx >= 0 ? doc.content.slides[pageIdx].blocks.find((b) => b.id === rule.target) : null;
         if (!blockDef) continue;
-        applied = applyRuleToTable(block, blockDef, rule, ast, doc, dataView);
+        applied = apply === 'text'
+          ? applyRuleToText(block, blockDef, rule)
+          : applyRuleToImage(block, blockDef, rule);
       } else {
-        applied = applyRuleToChart(block, rule, ast, doc, dataView);
+        // data 规则：原 chart/table 数据求值
+        if (block.type !== 'chart' && block.type !== 'table') {
+          result.errors.push({ ruleId: rule.id, message: `目标块 ${rule.target} 类型 ${block.type} 暂不支持标注` });
+          continue;
+        }
+        if (block.type === 'chart' && !hasView) continue;
+        let ast;
+        try {
+          ast = parse(rule.when);
+        } catch (e) {
+          result.errors.push({ ruleId: rule.id, message: `表达式错误：${e.message}` });
+          continue;
+        }
+        if (block.type === 'table') {
+          const pageIdx = doc.content.slides.findIndex((sl) => (sl.blocks || []).some((b) => b.id === rule.target));
+          const blockDef = pageIdx >= 0 ? doc.content.slides[pageIdx].blocks.find((b) => b.id === rule.target) : null;
+          if (!blockDef) continue;
+          applied = applyRuleToTable(block, blockDef, rule, ast, doc, dataView);
+        } else {
+          applied = applyRuleToChart(block, rule, ast, doc, dataView);
+        }
       }
       result.applied += applied;
       result.hits[rule.id] = (result.hits[rule.id] || 0) + applied;
@@ -70,6 +87,20 @@ function clearTableMarks(slideEl) {
     td.style.removeProperty('--cell-fill');
   });
   slideEl.querySelectorAll('.hb-table .hb-cell-tag').forEach((n) => n.remove());
+}
+
+/** v0.0.3：清理文字块样式 class + 图片块变换，供规则重算时还原初始态。 */
+function clearRichMarks(slideEl) {
+  slideEl.querySelectorAll('.hb-text-inner.hb-ann-text').forEach((inner) => {
+    const styleClasses = Array.from(inner.classList).filter((c) => c.startsWith('hb-ann-style-'));
+    styleClasses.forEach((c) => inner.classList.remove(c));
+    inner.classList.remove('hb-ann-text');
+  });
+  slideEl.querySelectorAll('.hb-block-image.hb-ann-image').forEach((block) => {
+    block.classList.remove('hb-ann-image');
+    const img = block.querySelector('.hb-img');
+    if (img) { img.style.removeProperty('transform'); img.style.removeProperty('object-fit'); }
+  });
 }
 
 function hexToRgba(hex, alpha) {
@@ -326,6 +357,80 @@ function ensureLayer(blockEl) {
     blockEl.appendChild(layer);
   }
   return layer;
+}
+
+// ---------- v0.0.3：文字块 / 图片块规则 ----------
+
+/** 把 match.pattern 编译为 RegExp；mode=regex 原样，否则按通配符（* → .*，? → .）转义。 */
+function compileMatch(match) {
+  const mode = (match?.mode || 'wildcard').toLowerCase();
+  const src = String(match?.pattern ?? '');
+  if (!src) return null;
+  if (mode === 'regex') {
+    try { return new RegExp(src); } catch (e) { throw new DslError(`正则无效：${e.message}`); }
+  }
+  // wildcard：逐字符转义正则元字符，仅 * / ? 放行
+  let out = '';
+  for (const ch of src) {
+    if (ch === '*') out += '.*';
+    else if (ch === '?') out += '.';
+    else out += /[.*+?^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
+  }
+  return new RegExp(out);
+}
+
+/** 文字块：按 content.text 匹配 → 套用命名样式 class（不写回模型，纯渲染层）。 */
+function applyRuleToText(hit, blockDef, rule) {
+  const inner = hit.el.querySelector('.hb-text-inner');
+  if (!inner) return 0;
+  const re = compileMatch(rule.match);
+  if (!re) return 0;
+  const text = String(blockDef.content?.text ?? inner.textContent ?? '');
+  if (!re.test(text)) return 0;
+  const action = rule.do || {};
+  const style = String(action.style || 'note');
+  // 白名单：只接受 styles.js 中的 text 类预设 id，避免注入任意 class
+  const allowed = new Set(['title', 'subtitle', 'body', 'note', 'quote', 'caption']);
+  const cls = allowed.has(style) ? `hb-ann-style-${style}` : 'hb-ann-style-note';
+  inner.classList.add('hb-ann-text');
+  inner.classList.add(cls);
+  const layer = ensureLayer(hit.el);
+  if (action.label) {
+    const badge = document.createElement('div');
+    badge.className = 'hb-annot hb-annot-badge';
+    badge.textContent = action.label;
+    if (action.fill) badge.style.background = action.fill;
+    layer.appendChild(badge);
+  }
+  return 1;
+}
+
+/** 图片块：按属性匹配 → 施加变换（写 hit.el 的 data 属性 + class，由 CSS 呈现）。 */
+function applyRuleToImage(hit, blockDef, rule) {
+  const img = hit.el.querySelector('.hb-img');
+  if (!img) return 0;
+  const re = compileMatch(rule.match);
+  if (re) {
+    const field = String(rule.match?.field || 'alt');
+    const value = field === 'asset' ? String(blockDef.content?.asset || '')
+      : field === 'src' ? String(blockDef.content?.src || '')
+      : String(blockDef.content?.alt || img.alt || '');
+    if (!re.test(value)) return 0;
+  }
+  const t = rule.do?.transform || {};
+  const transforms = [];
+  if (t.rotate) transforms.push(`rotate(${Number(t.rotate) || 0}deg)`);
+  if (t.flip_h) transforms.push('scaleX(-1)');
+  if (t.flip_v) transforms.push('scaleY(-1)');
+  if (t.scale && Number(t.scale) !== 1) transforms.push(`scale(${Number(t.scale)})`);
+  if (transforms.length) {
+    img.style.transform = (img.style.transform || '') + ' ' + transforms.join(' ');
+  }
+  if (t.auto_fit) {
+    img.style.objectFit = 'contain';
+  }
+  hit.el.classList.add('hb-ann-image');
+  return 1;
 }
 
 function buildAnnotationEl(kind, action, pct, row) {

@@ -10,6 +10,9 @@ import * as footer from './footer.js';
 import * as caption from './caption.js';
 import * as refs from './refs.js';
 import * as table from './table.js';
+import * as shape from './shape.js';
+import * as group from './group.js';
+import { effectiveBlock } from '../../layouts.js';
 
 const registry = Object.create(null);
 
@@ -21,14 +24,22 @@ export function has(type) {
   return Boolean(registry[type]);
 }
 
-/** 渲染单块到 slideEl，返回块根元素（供 editor 绑定交互）；未知类型降级为占位。 */
-export function renderBlock(slideEl, block, ctx) {
-  const renderer = registry[block.type];
-  const el = renderer ? renderer.render(block, ctx) : renderFallback(block);
+/** 创建块根元素（不挂 hb-block / 不进 slide），供组合子块复用同一渲染器。 */
+export function createBlockElement(block, ctx, extra = {}) {
+  const view = ctx?.doc && ctx?.slide ? effectiveBlock(block, ctx.doc, ctx.slide) : block;
+  const renderer = registry[view.type];
+  const el = renderer ? renderer.render(view, ctx) : renderFallback(view);
   el.dataset.blockId = block.id;
   el.dataset.blockType = block.type;
-  el.classList.add('hb-block');
+  for (const [k, v] of Object.entries(extra)) el.dataset[k] = v;
   if (block.locked === true) el.classList.add('locked');
+  return el;
+}
+
+/** 渲染单块到 slideEl，返回块根元素（供 editor 绑定交互）；未知类型降级为占位。 */
+export function renderBlock(slideEl, block, ctx) {
+  const el = createBlockElement(block, ctx);
+  el.classList.add('hb-block');
   slideEl.appendChild(el);
   return el;
 }
@@ -61,3 +72,5 @@ register('footer', footer);
 register('caption', caption);
 register('refs', refs);
 register('table', table);
+register('shape', shape);
+register('group', group);

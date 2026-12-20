@@ -7,6 +7,7 @@ data_refresh/export_pptx + print/fullscreen mock），验证：
   · P7：备注栏折叠、导出 PDF 打印视图、导出 PPTX 模型（文字已编译/图表已栅格化/备注）、演示模式（翻页/N 备注/Esc）
   · P7a：模板加载、插入模板、可折叠脚本编辑器、编辑保存落盘、运行脚本、新建空白脚本
   · U1：外壳（顶栏/文件菜单/7 选项卡功能区/左侧导航分段/右侧图标栏+任务窗格/状态栏/设置对话框）
+  · U7：文献窗格（Alt+5）/引用编号与缺失/refs 自动块/右键菜单/插入与编辑原文/导出上标/导入报告对话框
   · 零 JS 异常
 
 用法：python tools/headless_check.py
@@ -116,10 +117,15 @@ mock = r"""<script>
 window.__TAURI__ = {
   core: {
     invoke: function (cmd, args) {
-      if (cmd === 'doc_open') { window.__docOpenPath = args.path; return Promise.resolve({ ok: true, document: JSON.parse(JSON.stringify(__DOC_JSON__)) }); }
+      if (cmd === 'doc_open') { window.__docOpenPath = args.path; return Promise.resolve({ ok: true, document: JSON.parse(JSON.stringify(window.__docOpenDoc || __DOC_JSON__)) }); }
       if (cmd === 'ping') return Promise.resolve({ pong: true, ts: 'diag' });
       if (cmd === 'sidecar_hello') return Promise.resolve({ ok: true, payload: { hello: 'diag' } });
       if (cmd === 'doc_save') { window.__savedDoc = JSON.parse(JSON.stringify(args.document)); window.__docSavePath = args.path; return Promise.resolve({ ok: true }); }
+      if (cmd === 'export_pdf_headless') {
+        window.__pdfArgs = args;
+        if (window.__pdfFail) return Promise.resolve({ ok: false, error: window.__pdfFail });
+        return Promise.resolve({ ok: true, path: args.path, bytes: 8192, engine: 'webview2-print-to-pdf' });
+      }
       if (cmd === 'export_pptx') {
         window.__exportArgs = args;
         var sl = (args.payload && args.payload.slides) || [];
@@ -202,6 +208,49 @@ window.__TAURI__ = {
       }
       if (cmd === 'presenter_update') { window.__presenterUpdates = (window.__presenterUpdates || 0) + 1; window.__presenterPayload = args.payload; return Promise.resolve({ ok: true }); }
       if (cmd === 'presenter_close') { window.__presenterCloses = (window.__presenterCloses || 0) + 1; return Promise.resolve({ ok: true }); }
+      // U6：草稿恢复 / 自绘标题栏 / 窗口控制
+      if (cmd === 'recover_save') {
+        (window.__recoverCalls = window.__recoverCalls || []).push({ cmd: cmd, args: args });
+        return Promise.resolve({ ok: true, doc_id: args.docId, updated_at: '2026-12-18T10:00:00+08:00' });
+      }
+      if (cmd === 'recover_list') return Promise.resolve(window.__recoverList || []);
+      if (cmd === 'recover_load') {
+        (window.__recoverCalls = window.__recoverCalls || []).push({ cmd: cmd, args: args });
+        if (window.__recoverLoadFail) return Promise.resolve({ ok: false, error: '草稿损坏' });
+        return Promise.resolve({ ok: true, document: JSON.parse(JSON.stringify(window.__recoverDoc || {})) });
+      }
+      if (cmd === 'recover_discard') {
+        (window.__recoverCalls = window.__recoverCalls || []).push({ cmd: cmd, args: args });
+        return Promise.resolve({ ok: true, removed: true });
+      }
+      if (cmd === 'set_custom_titlebar') {
+        (window.__winCalls = window.__winCalls || []).push({ cmd: cmd, args: args });
+        if (window.__titlebarFail) return Promise.resolve({ ok: false, error: '模拟失败' });
+        return Promise.resolve({ ok: true, custom: args.enabled });
+      }
+      if (cmd === 'win_minimize' || cmd === 'win_toggle_maximize' || cmd === 'win_close') {
+        (window.__winCalls = window.__winCalls || []).push({ cmd: cmd, args: args });
+        return Promise.resolve({ ok: true, maximized: true });
+      }
+      // U7：文献库文件读取 / Zotero 本机 API（实验）/ 文档导入（PPTX·DOCX）
+      if (cmd === 'read_refs_file') {
+        window.__refsReadArgs = args;
+        if (window.__refsReadFail) return Promise.resolve({ ok: false, error: window.__refsReadFail });
+        var rt = window.__refsText || '';
+        return Promise.resolve({ ok: true, path: args.path, text: rt, size: rt.length, mtime_ms: window.__refsMtime || 1700000000000 });
+      }
+      if (cmd === 'zotero_local_fetch') {
+        window.__zoteroFetches = (window.__zoteroFetches || 0) + 1;
+        if (window.__zoteroFail) return Promise.resolve({ ok: false, error: window.__zoteroFail });
+        var zi = window.__zoteroItems || [];
+        return Promise.resolve({ ok: true, items: zi, total: zi.length });
+      }
+      if (cmd === 'import_document') {
+        window.__importCalls = window.__importCalls || [];
+        window.__importCalls.push({ path: args.path, kind: args.kind });
+        if (window.__importFail) return Promise.resolve({ ok: false, error: window.__importFail });
+        return Promise.resolve({ ok: true, document: JSON.parse(JSON.stringify(window.__importDoc || {})), report: JSON.parse(JSON.stringify(window.__importReport || {})) });
+      }
       return Promise.resolve({ ok: true });
     }
   }
@@ -641,6 +690,42 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
   clickSel('.rail-btn[data-pane="props"]');
   u1.paneProps = String(!document.getElementById('pane-wrap').classList.contains('collapsed') &&
     document.querySelector('.task-pane[data-pane="props"]').classList.contains('active'));
+
+  // v0.0.3 UI 改造断言
+  // #1 新建标签加号紧跟最后一个标签（doc-tabs 不再 flex:1 撑满）
+  u1.v030TabAddFollows = String((function () {
+    var tabs = document.getElementById('doc-tabs'), add = document.getElementById('btn-new-tab');
+    if (!tabs || !add) return false;
+    var tr = tabs.getBoundingClientRect(), ar = add.getBoundingClientRect();
+    return Math.abs(ar.left - tr.right) < 24; // 加号紧贴标签区右侧
+  })());
+  // #3 ribbon 不再横向滚动，组内按钮可换行
+  u1.v030RibbonWrap = String((function () {
+    var rib = document.querySelector('.ribbon'), body = document.querySelector('.rgroup-body');
+    return rib && body && getComputedStyle(rib).overflowX !== 'auto' && getComputedStyle(body).flexWrap === 'wrap';
+  })());
+  // #10 页面结构独立标签 + Alt+6
+  clickSel('.rail-btn[data-pane="structure"]');
+  u1.v030StructPane = String(document.querySelector('.task-pane[data-pane="structure"]').classList.contains('active') &&
+    !!document.getElementById('tree'));
+  clickSel('.rail-btn[data-pane="props"]');
+  // #6 右侧历史记录标签 + Alt+7 + 列表渲染
+  u1.v030HistPane = String(!!document.querySelector('.rail-btn[data-pane="history"]'));
+  keyMod('7', { altKey: true });
+  await sleep(20);
+  u1.v030HistAlt7 = String(document.querySelector('.task-pane[data-pane="history"]').classList.contains('active') &&
+    !!document.getElementById('history-list') && document.querySelectorAll('#history-list .history-item').length >= 1);
+  clickSel('.rail-btn[data-pane="props"]');
+  // #12 母版工具条在顶部（非底部）
+  u1.v030MasterBarTop = String((function () {
+    var bar = document.getElementById('master-bar'), r = bar.getBoundingClientRect();
+    return r.top >= 0 && r.top < window.innerHeight / 2;
+  })());
+  // #2 脚本编辑器为浮窗：关闭按钮存在、拖动把手存在、遮罩存在
+  u1.v030ScriptFloat = String(!!document.getElementById('btn-script-close') &&
+    !!document.getElementById('sd-head') && !!document.getElementById('sd-mask'));
+  // #9 图片粘贴：共用的图片落地函数已暴露（文件导入与剪贴板粘贴共用）
+  u1.v030ImagePaste = String(typeof window.__hb.placeImageAsset === 'function');
   // 功能区 data-cmd 委托（标注 tab → 规则管理器）
   clickSel('.tab[data-tab="annot"]');
   clickSel('.ribbon-panel[data-panel="annot"] [data-cmd="pane-annot"]');
@@ -787,6 +872,18 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
   keyMod('z', { ctrlKey: true });
   await sleep(60);
   u2.undoAgain = docBlocks0().length;
+
+  // v0.0.3 #6 历史列表点击跳转（撤销一步 → 重做一步，相对断言）
+  var hbNow = window.__hb.history.entries();
+  u2.histItemCount = hbNow.items.length;
+  var prevIdx = Math.max(0, hbNow.cursor - 1);
+  var btnPrev = document.querySelector('#history-list .history-item[data-hist-index="' + prevIdx + '"]');
+  u2.histBtnExists = String(!!btnPrev);
+  if (btnPrev) { btnPrev.click(); await sleep(60); }
+  u2.histUndoJump = String(window.__hb.history.entries().cursor === prevIdx);
+  var btnCur = document.querySelector('#history-list .history-item[data-hist-index="' + hbNow.cursor + '"]');
+  if (btnCur) { btnCur.click(); await sleep(60); }
+  u2.histRedoJump = String(window.__hb.history.entries().cursor === hbNow.cursor);
 
   // U2-3 文本格式（加粗 / 居中 / 颜色 / 样式 + 撤销还原）与迷你工具栏
   selOne('b1');
@@ -1321,6 +1418,70 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
   u3.ruleEnabled = (ruleHi.enabled !== false && document.querySelectorAll('.hb-block-table td.hb-cell-hl').length === 1 &&
     document.getElementById('rule-list').textContent.indexOf('命中 1 处') >= 0) ? 'yes' : 'no';
 
+  // ===== v0.0.3 #11：文字块 / 图片块标注规则 + 图层排序 =====
+  HB.canvas.goto(0); // s1 封面：含文字块 b1「封面标题」
+  await sleep(80);
+  // 文字规则：通配符「封面*」匹配 b1 → 套 note 样式
+  var anApply = document.getElementById('an-apply');
+  anApply.value = 'text'; anApply.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+  u3.v030ApplySwitch = (document.getElementById('an-scope').closest('.row').style.display === 'none' &&
+    document.getElementById('an-match').closest('.row').style.display !== 'none' &&
+    document.getElementById('an-target').querySelector('option[value="b1"]') !== null) ? 'yes' : 'no';
+  document.getElementById('an-target').value = 'b1';
+  document.getElementById('an-match-mode').value = 'wildcard';
+  document.getElementById('an-match').value = '封面*';
+  document.getElementById('an-style').value = 'note';
+  document.getElementById('btn-add-rule').click();
+  await sleep(100);
+  var textRule = HB.getDoc().annotations.rules.filter(function (r) { return r.apply === 'text' && r.target === 'b1'; })[0];
+  u3.v030TextRule = (!!textRule && textRule.match.pattern === '封面*' && textRule.do.style === 'note' &&
+    !!HB.canvas.stage.querySelector('[data-block-id="b1"] .hb-text-inner.hb-ann-style-note')) ? 'yes' : 'no';
+  // 正则模式：\d+ 不匹配中文标题 → 不命中
+  var reRule = textRule;
+  reRule.match = { mode: 'regex', pattern: '\\d+' };
+  HB.applyAnnotations();
+  await sleep(60);
+  u3.v030RegexMiss = (!HB.canvas.stage.querySelector('[data-block-id="b1"] .hb-ann-style-note')) ? 'yes' : 'no';
+  reRule.match = { mode: 'wildcard', pattern: '封面*' };
+  HB.applyAnnotations();
+  await sleep(60);
+  // 图片规则：动态注入图片块 → 属性匹配 → 变换
+  var vdoc = HB.getDoc();
+  vdoc.content.slides[0].blocks.push({ id: 'vimg1', type: 'image', layer: 'layout',
+    rect: { x: 0.6, y: 0.3, w: 0.3, h: 0.3 }, content: { asset: 'assets/chart1.svg', alt: '封面图' } });
+  HB.canvas.setDocument(vdoc, true);
+  await sleep(80);
+  anApply.value = 'image'; anApply.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+  document.getElementById('an-target').value = 'vimg1';
+  document.getElementById('an-match-mode').value = 'wildcard';
+  document.getElementById('an-match').value = '封面*';
+  document.getElementById('an-match-field').value = 'alt';
+  document.getElementById('an-rotate').value = '90';
+  document.getElementById('an-flip-h').checked = true;
+  document.getElementById('btn-add-rule').click();
+  await sleep(100);
+  var imgEl = HB.canvas.stage.querySelector('[data-block-id="vimg1"] .hb-img');
+  u3.v030ImageRule = (!!imgEl && imgEl.style.transform.indexOf('rotate(90deg)') >= 0 &&
+    imgEl.style.transform.indexOf('scaleX(-1)') >= 0 &&
+    !!HB.canvas.stage.querySelector('[data-block-id="vimg1"].hb-ann-image')) ? 'yes' : 'no';
+  // 图层排序：新增两条规则，上移一条验证顺序变化
+  var rulesNow = HB.getDoc().annotations.rules;
+  var orderBefore = rulesNow.map(function (r) { return r.id; }).join(',');
+  var upBtn = document.querySelector('#rule-list [data-rule-up]:not([disabled])');
+  if (upBtn) upBtn.click();
+  await sleep(80);
+  var orderAfter = HB.getDoc().annotations.rules.map(function (r) { return r.id; }).join(',');
+  u3.v030LayerOrder = (orderBefore !== orderAfter) ? 'yes' : 'no';
+  // 清理：删除新增的 text/image 规则 + 图片块，恢复原状
+  var doc2 = HB.getDoc();
+  doc2.annotations.rules = doc2.annotations.rules.filter(function (r) { return r.apply !== 'text' && r.apply !== 'image'; });
+  doc2.content.slides[0].blocks = doc2.content.slides[0].blocks.filter(function (b) { return b.id !== 'vimg1'; });
+  HB.canvas.setDocument(doc2, true);
+  anApply.value = 'data'; anApply.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+
   // 脚本表格失败保留上次快照
   window.__tableRefreshFail = true;
   document.getElementById('opt-table-refresh').click();
@@ -1373,6 +1534,27 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
   document.querySelector('#source-list [data-src-action="refresh"]').click();
   await sleep(110);
   u3.srcSnapshotRefresh = document.getElementById('doc-status').textContent.indexOf('已固化') >= 0 ? 'yes' : 'no';
+
+  // ===== v0.0.3 #8-B2：脚本管理器（脚本 + 产物分区） =====
+  document.querySelector('.rail-btn[data-pane="data"]').click();
+  await sleep(60);
+  u3.v030MgrTitle = (document.querySelector('.task-pane[data-pane="data"] .pane-head h2').textContent === '脚本管理器') ? 'yes' : 'no';
+  // 产物列表应列出文档内的图表/表格/文字块（当前文档含 c1 图表、b1 文字等）
+  var outItems = document.querySelectorAll('#sm-output-list [data-sm-output]');
+  u3.v030Outputs = (outItems.length >= 3 && !!document.querySelector('#sm-output-list [data-sm-output="c1"]') &&
+    document.getElementById('sm-output-count').textContent === String(outItems.length)) ? 'yes' : 'no';
+  // 点击产物项 → 选中该块
+  document.querySelector('#sm-output-list [data-sm-output="c1"]').click();
+  await sleep(60);
+  u3.v030Locate = (HB.editor.getSelectedId() === 'c1') ? 'yes' : 'no';
+  // 注入脚本 → 脚本列表反映（listScripts 从 extras 读 scripts/*.py）
+  var mgrDoc = HB.getDoc();
+  mgrDoc.extras = mgrDoc.extras || {};
+  mgrDoc.extras['scripts/mgr_test.py'] = Array.from(new TextEncoder().encode('print("x")'));
+  HB.canvas.setDocument(mgrDoc, false);
+  HB.renderSourceWorkbench();
+  await sleep(60);
+  u3.v030ScriptList = (!!document.querySelector('#sm-script-list [data-sm-script="scripts/mgr_test.py"]')) ? 'yes' : 'no';
 
   // ================= U4：模板中心 / 文档主题 / 空页占位 / 首次引导 =================
   var u4 = {};
@@ -1522,7 +1704,1358 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
   key('Escape'); await sleep(60);
   window.__presenterOpen = { ok: false, reason: '未检测到第二显示器', count: 1 };
 
+  // ================= U6：命令面板 / 快捷键总表 / 标尺与网格 / 专注模式 / 草稿恢复 / 反馈 / 自绘标题栏 / 虚拟滚动 =================
+  var u6 = {};
+  var fb = await import('./feedback.js');
+  var stMod = await import('./store.js');
+  document.getElementById('export-dialog').hidden = true;
+  document.querySelectorAll('#toast-stack .toast-item').forEach(function (n) { n.remove(); });
+  document.querySelectorAll('#banner-stack .banner-item').forEach(function (n) { n.remove(); });
+  HB.canvas.goto(0);
+  if (HB.editor.hasSelection()) HB.editor.clearSelection();
+  await sleep(40);
+
+  // 1) Ctrl+K 打开命令面板：焦点在输入框、条目覆盖命令与动态内容
+  keyMod('k', { ctrlKey: true });
+  await sleep(50);
+  var pal = HB.palette;
+  var items0 = pal.getItems();
+  u6.open = String(!document.getElementById('cmd-palette').hidden && pal.isOpen());
+  u6.inputFocus = String(document.activeElement === document.getElementById('cp-input'));
+  u6.itemCount = String(items0.length);
+  u6.hasCats = String(pal.getCategory() === 'all' && document.querySelectorAll('#cp-cats [data-cp-cat]').length === 7);
+  u6.cmdCount = String(items0.filter(function (i) { return i.category === 'cmd'; }).length);
+  u6.kinds = ['page', 'block', 'rule', 'script', 'template'].filter(function (c) {
+    return items0.some(function (i) { return i.category === c; });
+  }).join(',');
+
+  // 2) 拼音首字母（sx → 刷新 / bc → 保存）
+  pal.query('sx');
+  u6.pinyin = String(pal.getVisibleLabels().some(function (l) { return l.indexOf('刷新') === 0; }));
+  pal.query('bc');
+  u6.pinyin2 = String(pal.getVisibleLabels().some(function (l) { return l.indexOf('保存') === 0; }));
+
+  // 3) 页面条目：检索「第 2 页」并 Enter 执行 → 切页并关闭面板
+  pal.query('第 2 页');
+  var pageLabs = pal.getVisibleLabels();
+  u6.pageHit = pageLabs.length ? pageLabs[0] : '';
+  var beforePage = HB.canvas.getPageIndex();
+  pal.moveActive(1);
+  pal.moveActive(-1);
+  pal.executeActive();
+  await sleep(50);
+  u6.pageJump = String(beforePage !== 1 && HB.canvas.getPageIndex() === 1);
+  u6.closedByExec = String(document.getElementById('cmd-palette').hidden && !pal.isOpen());
+
+  // 4) Tab 切换分类 / 块条目执行（切页并选中）→ aria-label / 屏幕阅读器状态
+  keyMod('k', { ctrlKey: true });
+  await sleep(30);
+  var cpInput = document.getElementById('cp-input');
+  cpInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  u6.tabCat = pal.getCategory();
+  cpInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+  u6.tabCatBack = pal.getCategory();
+  pal.setCategory('block');
+  pal.query('');
+  u6.blockHit = String(pal.getVisibleLabels().length);
+  pal.executeActive();
+  await sleep(60);
+  u6.blockSelect = String(HB.editor.getSelectedIds().length === 1);
+  var selEl = document.querySelector('.hb-block.selected');
+  u6.a11yLabel = selEl ? (selEl.getAttribute('aria-label') || '') : '';
+  u6.a11yRole = selEl ? ((selEl.getAttribute('role') || '') + '/' + (selEl.getAttribute('tabindex') || '')) : '';
+  u6.srStatus = document.getElementById('sr-status').textContent;
+
+  // 5) 无结果提示 + Esc 关闭
+  keyMod('k', { ctrlKey: true });
+  await sleep(30);
+  pal.query('zzzzqqqq');
+  u6.emptyShown = String(!document.getElementById('cp-empty').hidden && pal.getVisible().length === 0);
+  key('Escape');
+  await sleep(30);
+  u6.escClosed = String(document.getElementById('cmd-palette').hidden && !pal.isOpen());
+
+  // 6) F1 快捷键总表：分组/条目齐全，Esc 关闭
+  key('F1');
+  await sleep(30);
+  u6.scOpen = String(!document.getElementById('shortcuts-dialog').hidden);
+  u6.scGroups = String(document.querySelectorAll('#shortcuts-body .sc-group').length);
+  u6.scRows = String(document.querySelectorAll('#shortcuts-body .sc-row').length);
+  key('Escape');
+  await sleep(30);
+  u6.scClosed = String(document.getElementById('shortcuts-dialog').hidden);
+
+  // 7) Ctrl+F1 折叠 / 展开功能区
+  keyMod('F1', { ctrlKey: true });
+  await sleep(30);
+  u6.ribbonCollapsed = String(document.documentElement.classList.contains('ribbon-collapsed') && getComputedStyle(document.querySelector('.ribbon')).display === 'none');
+  keyMod('F1', { ctrlKey: true });
+  await sleep(30);
+  u6.ribbonRestored = String(!document.documentElement.classList.contains('ribbon-collapsed'));
+
+  // 8) Alt+1…4 切换右侧窗格
+  keyMod('3', { altKey: true });
+  await sleep(30);
+  u6.paneAnnot = String(document.querySelector('.task-pane[data-pane="annot"]').classList.contains('active'));
+  keyMod('1', { altKey: true });
+  await sleep(20);
+  u6.paneProps = String(document.querySelector('.task-pane[data-pane="props"]').classList.contains('active'));
+
+  // 9) 专注模式：Ctrl+Shift+H 进入（隐藏外壳与左右栏），Esc 退出
+  keyMod('h', { ctrlKey: true, shiftKey: true });
+  await sleep(50);
+  var hiddenTop = getComputedStyle(document.querySelector('.shell-top')).display === 'none';
+  var hiddenLeft = getComputedStyle(document.querySelector('.left')).display === 'none';
+  var hiddenRight = getComputedStyle(document.querySelector('.right')).display === 'none';
+  u6.focusOn = String(document.body.classList.contains('focus-mode') && hiddenTop && hiddenLeft && hiddenRight && !document.getElementById('focus-exit').hidden);
+  u6.focusCanvasKept = String(getComputedStyle(document.querySelector('.center')).display !== 'none');
+  key('Escape');
+  await sleep(50);
+  u6.focusOff = String(!document.body.classList.contains('focus-mode') && document.getElementById('focus-exit').hidden);
+
+  // 10) 标尺开关：0–100% 每 5% 一刻度（21 条，主刻度 11 条，标签 6 个），对齐画布，显隐落 app_state
+  var chkR = document.getElementById('chk-rulers');
+  chkR.checked = true; chkR.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+  u6.rulerOn = String(HB.rulers.isVisible() && !document.getElementById('hb-rulers').hidden);
+  u6.rulerTicks = document.querySelectorAll('#ruler-h .rtick').length + '/' + document.querySelectorAll('#ruler-v .rtick').length;
+  u6.rulerMajor = document.querySelectorAll('#ruler-h .rtick.major').length + '/' + document.querySelectorAll('#ruler-v .rtick.major').length;
+  u6.rulerLabels = Array.prototype.map.call(document.querySelectorAll('#ruler-h .rlab'), function (n) { return n.textContent; }).join(',');
+  var rr = document.getElementById('ruler-h').getBoundingClientRect();
+  var srect = HB.canvas.stage.getBoundingClientRect();
+  u6.rulerPos = String(Math.abs(rr.left - srect.left) < 3 && rr.bottom <= srect.top + 1 && rr.width > 50);
+  await waitFor(function () { return (window.__appState || {}).showRulers === true; }, 3000);
+  u6.rulerSaved = String((window.__appState || {}).showRulers === true);
+  chkR.checked = false; chkR.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(40);
+  u6.rulerOff = String(!HB.rulers.isVisible() && document.getElementById('hb-rulers').hidden);
+
+  // 11) 网格开关（视图面板复选框 → 文档 layout.show_grid + 根类）
+  var chkV = document.getElementById('chk-view-grid');
+  HB.setGrid(false);
+  await sleep(30);
+  chkV.checked = true; chkV.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(30);
+  u6.gridOn = String(HB.getDoc().layout.canvas.show_grid === true && document.documentElement.classList.contains('doc-show-grid') && chkV.checked);
+  chkV.checked = false; chkV.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(30);
+  u6.gridOff = String(HB.getDoc().layout.canvas.show_grid === false && !document.documentElement.classList.contains('doc-show-grid'));
+
+  // 12) Toast：右下角堆叠最多 3 条，role=status，可带动作按钮
+  var tAct = 0;
+  for (var ti = 0; ti < 4; ti++) fb.toast('提示 ' + ti, { type: ti === 1 ? 'fail' : 'ok' });
+  fb.toast('可撤销', { type: 'info', action: { label: '撤销', onClick: function () { tAct++; } } });
+  var tItems = document.querySelectorAll('#toast-stack .toast-item');
+  u6.toastCount = String(tItems.length);
+  u6.toastRole = (document.getElementById('toast-stack').getAttribute('role') || '') + '/' + (tItems[0] ? tItems[0].getAttribute('role') : '');
+  var tActBtn = document.querySelector('#toast-stack .toast-action');
+  if (tActBtn) tActBtn.click();
+  u6.toastAction = String(tAct === 1);
+  fb.clearToasts();
+  u6.toastCleared = String(document.querySelectorAll('#toast-stack .toast-item').length === 0);
+
+  // 13) 保存失败横幅：可操作错误（重试 / 另存为），同 id 替换不重复堆叠
+  HB.showSaveErrorBanner('D:/tmp/demo.hb', '磁盘已满');
+  await sleep(30);
+  var sb = document.querySelector('#banner-stack [data-banner-id="save-error"]');
+  u6.saveBanner = String(!!sb && (sb.textContent || '').indexOf('磁盘已满') >= 0 && sb.querySelectorAll('.banner-btn').length === 2);
+  HB.showSaveErrorBanner('D:/tmp/demo.hb', '再次失败');
+  await sleep(20);
+  u6.bannerSingle = String(document.querySelectorAll('#banner-stack [data-banner-id="save-error"]').length === 1);
+  fb.removeBanner('save-error');
+  u6.bannerRemoved = String(document.querySelectorAll('#banner-stack .banner-item').length === 0);
+
+  // 14) 草稿恢复：定时快照（仅脏标签，开关可控）/ 启动横幅 / 恢复 / 丢弃
+  window.__recoverCalls = [];
+  window.__recoverList = [];
+  HB.setGrid(true);
+  await sleep(30);
+  var savedN = await HB.recoverTick();
+  await sleep(60);
+  var rsave = (window.__recoverCalls || []).filter(function (c) { return c.cmd === 'recover_save'; });
+  u6.tickSaved = String(savedN);
+  u6.tickCalls = String(rsave.length);
+  u6.tickDoc = rsave.length ? (rsave.some(function (c) {
+    return c.args && c.args.docId === HB.getDoc().manifest.doc_id && c.args.document && c.args.document.manifest;
+  }) ? 'yes' : 'no') : 'no';
+  stMod.patchState({ autoRecover: false });
+  await sleep(30);
+  u6.tickOff = String(await HB.recoverTick());
+  stMod.patchState({ autoRecover: true });
+  await sleep(30);
+  HB.setGrid(false);
+
+  var entryRec = { doc_id: 'rc-1', title: '恢复测试', path: '', updated_at: '2026-12-18T10:00:00+08:00', size: 1234 };
+  window.__recoverList = [entryRec];
+  await HB.checkRecoverDrafts();
+  await sleep(20);
+  var rb = document.querySelector('#banner-stack [data-banner-id="recover-draft"]');
+  u6.recBanner = String(!!rb && (rb.textContent || '').indexOf('恢复测试') >= 0 && rb.querySelectorAll('.banner-btn').length === 2);
+  var recDoc = JSON.parse(JSON.stringify(HB.getDoc()));
+  recDoc.manifest.doc_id = 'rc-1';
+  recDoc.manifest.title = '恢复测试';
+  window.__recoverDoc = recDoc;
+  window.__recoverCalls = [];
+  var tabsBefore = HB.docTabs.length;
+  await HB.recoverDraft(entryRec);
+  await sleep(60);
+  u6.recRestored = String(HB.getDoc().manifest.title === '恢复测试' && HB.docTabs.length === tabsBefore + 1 && HB.getDoc().content.slides.length === recDoc.content.slides.length);
+  u6.recDirty = String(document.getElementById('dirty-state').textContent.indexOf('未保存') >= 0);
+  u6.recHash = String(document.querySelectorAll('#toast-stack .toast-item').length > 0);
+  u6.recBannerGone = String(document.querySelectorAll('#banner-stack [data-banner-id="recover-draft"]').length === 0);
+
+  var entryDiscard = { doc_id: 'rc-2', title: '丢弃测试', path: '', updated_at: '2026-12-18T10:05:00+08:00', size: 99 };
+  window.__recoverList = [entryDiscard];
+  await HB.checkRecoverDrafts();
+  await sleep(20);
+  window.__recoverCalls = [];
+  await HB.discardDraft(entryDiscard);
+  await sleep(40);
+  u6.recDiscard = String((window.__recoverCalls || []).some(function (c) { return c.cmd === 'recover_discard' && c.args.docId === 'rc-2'; }) && document.querySelectorAll('#banner-stack [data-banner-id="recover-draft"]').length === 0);
+  window.__recoverList = [];
+
+  // 15) 保存成功：Toast「已保存」+ 清除草稿快照（recover_discard）
+  window.__recoverCalls = [];
+  var savedOk = await HB.saveDocTo('D:/tmp/u6-save.hb', '保存成功');
+  await sleep(40);
+  u6.saveOk = String(savedOk === true);
+  u6.saveToast = String(Array.prototype.some.call(document.querySelectorAll('#toast-stack .toast-item'), function (n) { return (n.textContent || '').indexOf('已保存') >= 0; }));
+  u6.saveDiscard = String((window.__recoverCalls || []).some(function (c) { return c.cmd === 'recover_discard' && c.args.docId === 'rc-1'; }));
+
+  // 16) 自绘标题栏开关：成功切类 + 显示窗口控制（最小化/最大化/关闭）；失败回退并提示
+  window.__winCalls = [];
+  window.__titlebarFail = false;
+  var chkT = document.getElementById('chk-custom-titlebar');
+  chkT.checked = true; chkT.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+  u6.tbOn = String(document.documentElement.classList.contains('custom-titlebar') && !document.getElementById('win-controls').hidden && chkT.checked);
+  u6.tbInvoke = String((window.__winCalls || []).some(function (c) { return c.cmd === 'set_custom_titlebar' && c.args.enabled === true; }));
+  ['btn-win-min', 'btn-win-max', 'btn-win-close'].forEach(function (id) { document.getElementById(id).click(); });
+  await sleep(40);
+  u6.tbWinCalls = ['win_minimize', 'win_toggle_maximize', 'win_close'].filter(function (cmd) {
+    return (window.__winCalls || []).some(function (c) { return c.cmd === cmd; });
+  }).join(',');
+  await waitFor(function () { return (window.__appState || {}).customTitlebar === true; }, 3000);
+  u6.tbSaved = String((window.__appState || {}).customTitlebar === true);
+  window.__titlebarFail = true;
+  chkT.checked = true; chkT.dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+  u6.tbFail = String(!document.documentElement.classList.contains('custom-titlebar') && chkT.checked === false && document.getElementById('win-controls').hidden === true && document.querySelectorAll('#toast-stack .toast-item.fail').length > 0);
+  window.__titlebarFail = false;
+
+  // 17) 大文档（>40 页）缩略图虚拟滚动：上下占位 + 仅视口切片；跳页后活动缩略图自动滚入
+  var vdoc = HB.getDoc();
+  var vbase = vdoc.content.slides[0];
+  var vneed = Math.max(0, 46 - vdoc.content.slides.length);
+  for (var vi = 0; vi < vneed; vi++) {
+    var vs = JSON.parse(JSON.stringify(vbase));
+    vs.id = 'vs' + vi;
+    vs.blocks.forEach(function (b, bi) { b.id = 'vb' + vi + '_' + bi; });
+    vdoc.content.slides.push(vs);
+  }
+  HB.canvas.setDocument(vdoc, true);
+  HB.canvas.goto(0);
+  await sleep(90);
+  var vlist = document.getElementById('slide-list');
+  u6.virtual = vlist.querySelectorAll('.slide-spacer').length + '/' + vlist.querySelectorAll('.slide-item').length + '/' + vdoc.content.slides.length;
+  HB.canvas.goto(vdoc.content.slides.length - 1);
+  await sleep(120);
+  var vAct = vlist.querySelector('.slide-item.active');
+  u6.virtualTail = vlist.querySelectorAll('.slide-item').length + '/' + (vAct ? vAct.dataset.idx : 'none');
+
+  // ================= U7：文献 / 引用 / 导入 =================
+  var u7 = {};
+  var u7ConfirmResult = true;
+  window.__confirmMsgs = [];
+  window.confirm = function (m) { window.__confirmMsgs.push(String(m)); return u7ConfirmResult; };
+  var u7Now = '2026-12-19T09:00:00+00:00';
+  function u7Block(bid, type, rect, content) {
+    return { id: bid, type: type, layer: 'layout', rect: rect, content: content };
+  }
+  window.__docOpenDoc = {
+    manifest: { format: 'hb', format_version: 1, doc_id: 'u7-doc-0001', title: '文献导入测试', canvas: 'slide-16x9',
+      cache_format: 'json', created_at: u7Now, updated_at: u7Now, app_version: '0.0.3' },
+    content: { slides: [
+      { id: 's1', name: '引用测试', notes: '', blocks: [
+        u7Block('t1', 'text', { x: 0.06, y: 0.08, w: 0.88, h: 0.14 },
+          { text: 'KRAS G12C 研究进展[@smith2020kras; @chen2021adc] 与联合方案[@lee2022trial, p. 12]，另有缺失[@ghost2024]。', style: 'h1' }),
+        u7Block('t2', 'text', { x: 0.06, y: 0.26, w: 0.88, h: 0.1 }, { text: '普通正文未引用。', style: 'body' }),
+        u7Block('rf1', 'refs', { x: 0.06, y: 0.42, w: 0.88, h: 0.34 }, { title: '参考文献' })
+      ] },
+      { id: 's2', name: '第二页', notes: '', blocks: [
+        u7Block('t3', 'text', { x: 0.06, y: 0.08, w: 0.88, h: 0.2 },
+          { text: '二次引用 [@smith2020kras] 与新增 [@wang2023book]。', style: 'body' })
+      ] }
+    ] },
+    annotations: { rules: [] }, sources: { sources: [] },
+    layout: { theme: 'brief-blue', font: { family: 'system-ui', h1: 48, body: 24 }, grid: { cols: 12, gap: 0.02 },
+      colors: { primary: '#1F5FBF', text: '#1F2328' }, header: { text: '', show_page: false }, footer: { text: '' } },
+    extras: {}
+  };
+  await HB.openDocAt('D:/tmp/u7-refs.hb');
+  await sleep(160);
+  u7.opened = String(!!HB.getDoc() && HB.getDoc().manifest.doc_id === 'u7-doc-0001');
+
+  // 1) 空库：Alt+5 打开文献窗格 → 空态；正文 [@key] 原样显示、无上标；refs 块无条目
+  keyMod('5', { altKey: true });
+  await sleep(60);
+  var u7Pane = document.querySelector('.task-pane[data-pane="refs"]');
+  var u7Empty = document.getElementById('refs-empty');
+  u7.paneRefs = String(!!u7Pane && u7Pane.classList.contains('active'));
+  u7.empty = String(!!u7Empty && !u7Empty.hidden && !!document.getElementById('btn-refs-select')
+    && document.getElementById('refs-count').textContent.indexOf('0 条') >= 0
+    && document.getElementById('btn-refs-sync').disabled === true);
+  var u7Stage = HB.canvas.stage;
+  var u7SlideA = u7Stage.querySelector('.hb-slide');
+  var u7TextInner0 = u7SlideA.querySelector('.hb-block-text .hb-text-inner');
+  u7.rawEmpty = String(!!u7TextInner0 && u7TextInner0.textContent.indexOf('[@smith2020kras; @chen2021adc]') >= 0
+    && u7SlideA.querySelectorAll('sup.hb-cite').length === 0
+    && u7Stage.querySelectorAll('.hb-block-refs.hb-refs-auto').length === 0
+    && u7Stage.querySelectorAll('.hb-block-refs .hb-ref-line').length === 0);
+
+  // 2) 选择 Zotero / BBT 导出的 CSL JSON → 写入 references + 标脏 + 能力标记
+  var u7Items = [
+    { id: 'smith2020kras', 'citation-key': 'smith2020kras', type: 'article-journal',
+      title: 'KRAS G12C inhibition in non-small cell lung cancer',
+      author: [{ family: 'Smith', given: 'John' }], issued: { 'date-parts': [[2020, 5]] },
+      'container-title': 'Journal of Thoracic Oncology', volume: '15', issue: '5', page: '712-724',
+      DOI: '10.1016/j.jtho.2020.01.001' },
+    { id: 'chen2021adc', type: 'article-journal', title: 'Antibody-drug conjugates in solid tumors',
+      author: [{ family: 'Chen', given: 'Li' }, { family: 'Wang', given: 'Fang' }, { family: 'Zhao', given: 'Yan' }, { family: 'Sun', given: 'Wei' }],
+      issued: { 'date-parts': [[2021, 3]] }, 'container-title': 'Cancer Cell', volume: '39', issue: '2', page: '88-102' },
+    { id: 'lee2022trial', type: 'paper-conference', title: 'Phase I trial of combined inhibition',
+      author: [{ family: 'Lee', given: 'Min' }], issued: { 'date-parts': [[2022]] },
+      'container-title': 'Proceedings of AACR 2022', publisher: 'AACR', 'publisher-place': 'Philadelphia', page: '101-103' },
+    { id: 'wang2023book', type: 'book', title: 'Clinical Oncology Handbook',
+      author: [{ family: 'Wang', given: 'Hui' }], issued: { 'date-parts': [[2023]] },
+      publisher: 'People Medical Publishing', 'publisher-place': 'Beijing' },
+    { id: 'roe2021review', type: 'article-journal', title: 'Uncited review of targeted therapy',
+      author: [{ family: 'Roe', given: 'Ann' }], issued: { 'date-parts': [[2021]] }, 'container-title': 'Nature Reviews' }
+  ];
+  window.__refsText = JSON.stringify(u7Items);
+  window.__refsMtime = 1700000000000;
+  window.__dialogOpen = 'D:/Zotero/bbt/refs.json';
+  document.getElementById('btn-refs-select').click();
+  await sleep(180);
+  window.__dialogOpen = undefined;
+  var u7DocRefs = HB.getDoc().references || {};
+  u7.syncOk = String((u7DocRefs.items || []).length === 5 && u7DocRefs.schema === 'huoban-refs-1'
+    && u7DocRefs.style === 'gb-t-7714-2015-numeric'
+    && !!u7DocRefs.source && u7DocRefs.source.kind === 'zotero-bbt-json'
+    && u7DocRefs.source.path === 'D:/Zotero/bbt/refs.json' && u7DocRefs.source.mtime_ms === 1700000000000
+    && (HB.getDoc().manifest.capabilities || []).indexOf('refs-zotero') >= 0
+    && document.getElementById('refs-count').textContent.indexOf('5 条') >= 0
+    && document.getElementById('refs-source').textContent.indexOf('refs.json') >= 0
+    && document.getElementById('dirty-state').textContent.indexOf('未保存') >= 0);
+  u7.syncToast = String(Array.prototype.some.call(document.querySelectorAll('#toast-stack .toast-item'), function (n) {
+    return (n.textContent || '').indexOf('已同步 5 条文献') >= 0 && (n.textContent || '').indexOf('refs.json') >= 0;
+  }));
+
+  // 3) 正文引用编译：上标 [1,2] / [3, p. 12]、缺失红色 [?ghost2024]；模型保留原文 [@key]
+  u7SlideA = u7Stage.querySelector('.hb-slide');
+  u7.sups = Array.prototype.map.call(u7SlideA.querySelectorAll('.hb-block-text sup.hb-cite'), function (n) { return n.textContent; }).join('|');
+  var u7MissEl = u7SlideA.querySelector('.hb-block-text .hb-cite-missing');
+  u7.missingText = u7MissEl ? u7MissEl.textContent : '';
+  var u7RawModel = HB.getDoc().content.slides[0].blocks[0].content.text;
+  u7.rawKept = String(u7RawModel.indexOf('[@smith2020kras; @chen2021adc]') >= 0
+    && u7RawModel.indexOf('[@lee2022trial, p. 12]') >= 0
+    && (u7SlideA.querySelector('.hb-block-text .hb-text-inner').getAttribute('data-raw') || '').indexOf('[@ghost2024]') >= 0);
+
+  // 4) refs 块自动模式：按编号列出全文被引条目（1..4），只读；GB/T 7714 类型标识
+  var u7RefsEl = u7SlideA.querySelector('.hb-block-refs');
+  var u7RefLines = Array.prototype.map.call(u7RefsEl.querySelectorAll('.hb-ref-line'), function (n) { return n.textContent; });
+  var u7RefsInner = u7RefsEl.querySelector('.hb-refs-inner');
+  u7.autoRefs = String(u7RefLines.length + '|' + u7RefsEl.classList.contains('hb-refs-auto') + '|' + (u7RefsInner.getAttribute('data-readonly') === '1'));
+  u7.refJ = String(!!u7RefLines[0] && u7RefLines[0].indexOf('SMITH J.') === 0 && u7RefLines[0].indexOf('KRAS G12C') >= 0
+    && u7RefLines[0].indexOf('[J]') >= 0 && u7RefLines[0].indexOf('2020') >= 0 && u7RefLines[0].indexOf('712-724') >= 0
+    && !!u7RefLines[1] && u7RefLines[1].indexOf('CHEN L, WANG F, ZHAO Y, 等.') === 0 && u7RefLines[1].indexOf('Cancer Cell') >= 0);
+  u7.refC = String(!!u7RefLines[2] && u7RefLines[2].indexOf('LEE M.') === 0 && u7RefLines[2].indexOf('[C]//') >= 0
+    && u7RefLines[2].indexOf('Proceedings of AACR 2022') >= 0);
+  u7.refM = String(!!u7RefLines[3] && u7RefLines[3].indexOf('WANG H.') === 0 && u7RefLines[3].indexOf('[M]') >= 0
+    && u7RefLines[3].indexOf('Clinical Oncology Handbook') >= 0 && u7RefLines[3].indexOf('Beijing') >= 0);
+  var u7AutoBefore = JSON.stringify(HB.getDoc().content.slides[0].blocks[2].content);
+  u7RefsInner.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await sleep(50);
+  u7.autoReadonly = String(!u7RefsInner.isContentEditable
+    && JSON.stringify(HB.getDoc().content.slides[0].blocks[2].content) === u7AutoBefore);
+
+  // 5) 窗格列表：被引次数 / 类型徽标 / 搜索 / 缺失引用定位
+  var u7SmithEl = document.querySelector('.refs-item[data-ref-key="smith2020kras"]');
+  var u7RoeEl = document.querySelector('.refs-item[data-ref-key="roe2021review"]');
+  var u7SmithCited = u7SmithEl ? u7SmithEl.querySelector('.refs-cited') : null;
+  var u7RoeCited = u7RoeEl ? u7RoeEl.querySelector('.refs-cited') : null;
+  u7.listCount = String(document.querySelectorAll('#refs-list .refs-item').length);
+  u7.listCited = String((u7SmithCited ? u7SmithCited.textContent : '') + '/' + (u7SmithCited && u7SmithCited.classList.contains('on') ? 'on' : 'off') + '|'
+    + (u7RoeCited ? u7RoeCited.textContent : '') + '/' + (u7RoeCited && u7RoeCited.classList.contains('on') ? 'on' : 'off'));
+  u7.listBadges = ['smith2020kras', 'lee2022trial', 'wang2023book'].map(function (k) {
+    var el = document.querySelector('.refs-item[data-ref-key="' + k + '"] .refs-badge');
+    return el ? el.textContent : '?';
+  }).join(',');
+  var u7SmithYear = u7SmithEl ? u7SmithEl.querySelector('.refs-year').textContent : '';
+  u7.listYear = String(u7SmithYear.indexOf('SMITH') >= 0 && u7SmithYear.indexOf('2020') >= 0);
+  var u7SearchEl = document.getElementById('refs-search');
+  u7SearchEl.value = 'Handbook';
+  u7SearchEl.dispatchEvent(new Event('input', { bubbles: true }));
+  await sleep(40);
+  var u7SearchN = document.querySelectorAll('#refs-list .refs-item').length;
+  u7SearchEl.value = '';
+  u7SearchEl.dispatchEvent(new Event('input', { bubbles: true }));
+  await sleep(40);
+  u7.search = String(u7SearchN + '|' + document.querySelectorAll('#refs-list .refs-item').length);
+
+  var u7MissBtns = document.querySelectorAll('#refs-missing-list .refs-missing-item');
+  var u7MissBtn = u7MissBtns[0];
+  u7.missingList = String(u7MissBtns.length === 1 && !document.getElementById('refs-missing-wrap').hidden
+    && document.getElementById('refs-missing-title').textContent.indexOf('缺失引用（1）') >= 0
+    && !!u7MissBtn && u7MissBtn.textContent.indexOf('[?ghost2024]') >= 0
+    && u7MissBtn.textContent.indexOf('文本 t1') >= 0 && u7MissBtn.textContent.indexOf('第 1 页') >= 0);
+  HB.canvas.goto(1);
+  await sleep(70);
+  u7MissBtn.click();
+  await sleep(90);
+  u7.missingLocate = String(HB.canvas.getPageIndex() === 0 && HB.editor.getSelectedId() === 't1'
+    && document.getElementById('doc-status').textContent.indexOf('已定位缺失引用') >= 0);
+
+  // 右键菜单：复制 [@key] / 复制格式化条目 / 查看字段 JSON（Esc 关闭）
+  document.querySelector('.refs-item[data-ref-key="smith2020kras"] [data-ref-copy]').click();
+  await sleep(30);
+  u7.copyKey = String(window.__hbCopied === '[@smith2020kras]');
+  window.__hbCopied = '';
+  var u7Row = document.querySelector('.refs-item[data-ref-key="smith2020kras"]');
+  u7Row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 320, clientY: 260 }));
+  await sleep(40);
+  var u7Menu = document.getElementById('refs-ctx-menu');
+  u7.ctxOpen = String(!!u7Menu && !u7Menu.hidden && u7Menu.querySelectorAll('[data-rm-act]').length === 3);
+  u7Menu.querySelector('[data-rm-act="copy-entry"]').click();
+  await sleep(40);
+  var u7CopiedEntry = String(window.__hbCopied || '');
+  u7.copyEntry = String(u7CopiedEntry.indexOf('[1] ') === 0 && u7CopiedEntry.indexOf('KRAS G12C') >= 0
+    && u7CopiedEntry.indexOf('Journal of Thoracic Oncology') >= 0 && u7Menu.hidden === true);
+  u7Row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 320, clientY: 260 }));
+  await sleep(30);
+  u7Menu.querySelector('[data-rm-act="view-json"]').click();
+  await sleep(40);
+  var u7JsonDlg = document.getElementById('refs-json-dialog');
+  var u7JsonShown = !u7JsonDlg.hidden && document.getElementById('refs-json-body').textContent.indexOf('"citation-key": "smith2020kras"') >= 0;
+  key('Escape');
+  await sleep(60);
+  u7.jsonDlg = String(u7JsonShown && u7JsonDlg.hidden === true);
+
+  // 6) 插入引用：选中文本块 t2 → 点「插入」追加 [@roe...]；渲染出 [5]；无文本块焦点时复制标记
+  HB.editor.selectBlock('t2');
+  await sleep(60);
+  document.querySelector('.refs-item[data-ref-key="roe2021review"] [data-ref-insert]').click();
+  await sleep(90);
+  var u7T2 = HB.getDoc().content.slides[0].blocks[1];
+  var u7TextBlocks = u7Stage.querySelectorAll('.hb-block-text');
+  var u7SupT2 = u7TextBlocks[1] ? Array.prototype.map.call(u7TextBlocks[1].querySelectorAll('sup.hb-cite'), function (n) { return n.textContent; }).join('|') : '';
+  u7.insert = String(u7T2.content.text === '普通正文未引用。 [@roe2021review]' && u7SupT2 === '[4]'
+    && document.getElementById('dirty-state').textContent.indexOf('未保存') >= 0);
+  HB.canvas.goto(1);
+  await sleep(70);
+  window.__hbCopied = '';
+  var u7NoIns = HB.insertCitation('chen2021adc');
+  await sleep(40);
+  u7.insertNoBlock = String(u7NoIns === false && window.__hbCopied === '[@chen2021adc]'
+    && HB.getDoc().content.slides[1].blocks[0].content.text.indexOf('chen2021adc') < 0);
+  HB.canvas.goto(0);
+  await sleep(70);
+
+  // 7) 就地编辑：进入编辑显示原始 [@key]；提交后模型仍为原文、显示重新编译
+  var u7T1Inner = u7Stage.querySelector('.hb-slide .hb-block-text .hb-text-inner');
+  u7T1Inner.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  await sleep(60);
+  var u7EditRawText = u7T1Inner.textContent;
+  u7.editRaw = String(u7T1Inner.isContentEditable && u7EditRawText.indexOf('[@smith2020kras; @chen2021adc]') >= 0
+    && u7EditRawText.indexOf('[1,2]') < 0);
+  u7T1Inner.textContent = u7EditRawText + ' 补充说明';
+  u7T1Inner.blur();
+  if (u7T1Inner.isContentEditable) u7T1Inner.dispatchEvent(new FocusEvent('blur'));
+  await sleep(90);
+  var u7T1After = HB.getDoc().content.slides[0].blocks[0];
+  var u7SupAfter = Array.prototype.map.call(u7Stage.querySelector('.hb-slide .hb-block-text').querySelectorAll('sup.hb-cite'), function (n) { return n.textContent; }).join('|');
+  u7.editCommit = String(u7T1After.content.text.indexOf('[@lee2022trial, p. 12]') >= 0
+    && u7T1After.content.text.indexOf('补充说明') >= 0 && u7T1After.content.text.indexOf('[1,2]') < 0
+    && u7SupAfter === '[1,2]|[3, p. 12]' && u7T1After.content.text.indexOf('[@ghost2024]') >= 0);
+
+  // 8) 保存落盘：references 进入文档对象；正文保留 [@key] 原文
+  await HB.saveDocTo('D:/tmp/u7-refs.hb', '保存文献');
+  await sleep(90);
+  var u7Saved = window.__savedDoc || {};
+  var u7SavedRefs = u7Saved.references || {};
+  u7.saved = String((u7SavedRefs.items || []).length === 5 && u7SavedRefs.schema === 'huoban-refs-1'
+    && !!u7SavedRefs.source && u7SavedRefs.source.kind === 'zotero-bbt-json'
+    && (u7Saved.manifest.capabilities || []).indexOf('refs-zotero') >= 0
+    && u7Saved.content.slides[0].blocks[0].content.text.indexOf('[@smith2020kras; @chen2021adc]') >= 0
+    && u7Saved.content.slides[0].blocks[2].content.title === '参考文献');
+  document.getElementById('export-path').value = 'D:/tmp/u7-export.pptx';
+
+  // 9) 导出 PPTX 模型：引用写为上标 run（baseline=30000）、缺失红、refs 块按编号输出
+  window.__exportArgs = null;
+  document.getElementById('btn-export-pptx').click();
+  await waitFor(function () { return !!window.__exportArgs; }, 8000);
+  await sleep(120);
+  var u7Pay = (window.__exportArgs || {}).payload || {};
+  var u7Sl0 = (u7Pay.slides || [])[0] || { blocks: [] };
+  var u7PptxSup = [], u7PptxMissing = [], u7PptxRefsText = [];
+  (u7Sl0.blocks || []).forEach(function (bl) {
+    if (bl.kind !== 'text') return;
+    (bl.paragraphs || []).forEach(function (p) {
+      (p.runs || []).forEach(function (ru) {
+        if (ru.baseline === '30000') u7PptxSup.push(ru.text);
+        if (ru.text === '[?ghost2024]') u7PptxMissing.push(ru.color || '');
+        if (ru.text && ru.text.indexOf('[') === 0 && ru.text.indexOf('] ') > 0) u7PptxRefsText.push(ru.text);
+      });
+    });
+  });
+  u7.pptx = String(u7PptxSup.slice(0, 2).join('|') === '[1,2]|[3, p. 12]' && u7PptxSup.indexOf('[4]') >= 0
+    && u7PptxMissing.length === 1 && u7PptxMissing[0] === 'CF222E'
+    && u7PptxRefsText.some(function (t) { return t.indexOf('[5] ') === 0 && t.indexOf('Clinical Oncology Handbook') >= 0; })
+    && u7PptxRefsText.some(function (t) { return t.indexOf('[4] ') === 0 && t.indexOf('ROE A.') === 0; }) === false
+    && u7PptxRefsText.some(function (t) { return t.indexOf('[4] ') === 0 && t.indexOf('Uncited review') >= 0; })
+    && u7Sl0.blocks.some(function (bl) { return bl.kind === 'text' && (bl.paragraphs || []).length === 6; }));
+
+  // 10) Zotero 本机 API（实验）：失败回退错误卡不覆盖旧库；成功合并
+  window.__zoteroFail = '连接被拒绝（需 Zotero 7 允许本机 API）';
+  document.getElementById('btn-refs-local').click();
+  await sleep(180);
+  var u7Err = document.getElementById('refs-error');
+  var u7Fb = String(!!u7Err && !u7Err.hidden && u7Err.textContent.indexOf('无法从 Zotero 本机 API 读取（实验性）') >= 0
+    && u7Err.textContent.indexOf('Better BibTeX') >= 0
+    && (HB.getDoc().references.items || []).length === 5);
+  window.__zoteroFail = undefined;
+  window.__zoteroItems = [{ id: 'zot1', type: 'book', title: 'Zotero 本机条目',
+    author: [{ family: 'Zot', given: 'A' }], issued: { 'date-parts': [[2024]] } }];
+  document.getElementById('btn-refs-local').click();
+  await sleep(220);
+  var u7ZDocRefs = HB.getDoc().references || {};
+  u7.zotero = String(u7Fb === 'true' && (u7ZDocRefs.items || []).length === 6
+    && !!u7ZDocRefs.source && u7ZDocRefs.source.kind === 'zotero-local-api'
+    && u7ZDocRefs.source.path === 'http://127.0.0.1:23119/api/users/0/items'
+    && u7Err.hidden === true
+    && document.getElementById('refs-count').textContent.indexOf('6 条') >= 0);
+
+  // 11) 导入 PowerPoint：文件菜单 → 对话框 → mock 文档 + 报告 → 新标签 + 报告对话框
+  function u7ImpDoc(kind) {
+    var now = '2026-12-19T10:00:00+00:00';
+    return {
+      manifest: { format: 'hb', format_version: 1, doc_id: 'imp-' + kind + '-1', title: kind === 'pptx' ? 'demo-3pages' : 'plan',
+        canvas: 'slide-16x9', cache_format: 'json', created_at: now, updated_at: now, app_version: '0.0.3', capabilities: ['import-' + kind] },
+      content: { slides: [
+        { id: 's1', name: '第 1 页', notes: '备注一', blocks: [
+          u7Block('b1', 'text', { x: 0.1, y: 0.1, w: 0.8, h: 0.1 }, { text: kind === 'pptx' ? '导入标题' : '文档标题', style: 'h1' }),
+          u7Block('b2', 'image', { x: 0.3, y: 0.3, w: 0.4, h: 0.3 }, { asset: 'assets/import_1.png', alt: '导入图片' })
+        ] },
+        { id: 's2', name: '第 2 页', notes: '', blocks: [
+          u7Block('b3', 'table', { x: 0.1, y: 0.2, w: 0.8, h: 0.3 }, { mode: 'static', title: '',
+            columns: [{ key: 'c0', title: '区域', type: 'text' }, { key: 'c1', title: '营收', type: 'number' }],
+            rows: [{ c0: '华东', c1: '428' }], show_header: true })
+        ] }
+      ] },
+      annotations: { rules: [] }, sources: { sources: [] },
+      layout: { theme: { id: 'brief-blue', palette: { primary: '#2563EB' } } },
+      extras: { 'assets/import_1.png': [137, 80, 78, 71, 13, 10, 26, 10] }
+    };
+  }
+  window.__importReport = { ok: true, file: 'demo-3pages.pptx', kind: 'pptx', pages: 2,
+    counts: { text: 3, image: 1, table: 1, notes: 1 },
+    degraded: [{ type: '形状', count: 2, reason: '自选形状/线条/箭头未导入' }],
+    warnings: ['原页面比例约 4:3，非 16:9；已等比缩放并居中留白'], truncated: false };
+  window.__importDoc = u7ImpDoc('pptx');
+  var u7Tabs0 = HB.docTabs.length;
+  window.__importCalls = [];
+  window.__dialogOpen = 'D:/imports/demo-3pages.pptx';
+  document.getElementById('btn-import-pptx').click();
+  await waitFor(function () { return !document.getElementById('import-report-dialog').hidden; }, 4000);
+  await sleep(140);
+  window.__dialogOpen = undefined;
+  var u7Rep = document.getElementById('import-report-dialog');
+  var u7Chips = document.getElementById('import-report-counts').textContent;
+  var u7Degr = document.getElementById('import-report-degraded').textContent;
+  var u7ImpArgs = (window.__importCalls || [])[(window.__importCalls || []).length - 1] || {};
+  var u7NewDoc = HB.getDoc();
+  u7.impPptx = String(u7ImpArgs.path === 'D:/imports/demo-3pages.pptx' && u7ImpArgs.kind === 'pptx'
+    && HB.docTabs.length === u7Tabs0 + 1 && !u7Rep.hidden
+    && document.getElementById('import-report-summary').textContent.indexOf('共 2 页') >= 0
+    && document.getElementById('import-report-summary').textContent.indexOf('PowerPoint') >= 0
+    && u7Chips.indexOf('页 2') >= 0 && u7Chips.indexOf('文本块 3') >= 0 && u7Chips.indexOf('图片 1') >= 0
+    && u7Chips.indexOf('表格 1') >= 0 && u7Chips.indexOf('备注 1') >= 0
+    && u7Degr.indexOf('形状 × 2：自选形状/线条/箭头未导入') >= 0 && u7Degr.indexOf('16:9') >= 0
+    && u7NewDoc.manifest.title === 'demo-3pages' && u7NewDoc.content.slides.length === 2
+    && u7NewDoc.content.slides[1].blocks[0].type === 'table' && u7NewDoc.content.slides[1].blocks[0].content.mode === 'static'
+    && u7Stage.querySelectorAll('.hb-block-image img').length === 1
+    && String(u7Stage.querySelector('.hb-block-image img').src).indexOf('data:image/png') === 0
+    && document.getElementById('dirty-state').textContent.indexOf('未保存') >= 0);
+  document.getElementById('btn-import-open').click();
+  await sleep(50);
+  u7.impOpen = String(u7Rep.hidden === true && HB.docTabs.length === u7Tabs0 + 1
+    && HB.getDoc().manifest.doc_id === 'imp-pptx-1');
+
+  // 12) 导入 Word：先取消确认（不调后端），再确认 → 报告 → 丢弃标签
+  window.__importCalls = [];
+  window.__dialogOpen = 'D:/imports/plan.docx';
+  u7ConfirmResult = false;
+  window.__confirmMsgs = [];
+  await HB.onImportKind('docx');
+  await sleep(70);
+  window.__dialogOpen = undefined;
+  u7.impCancel = String((window.__importCalls || []).length === 0
+    && window.__confirmMsgs.length === 1 && window.__confirmMsgs[0].indexOf('内容流重排') >= 0
+    && document.getElementById('doc-status').textContent.indexOf('已取消导入') >= 0
+    && document.getElementById('import-report-dialog').hidden === true);
+  window.__importReport = { ok: true, file: 'plan.docx', kind: 'docx', pages: 2,
+    counts: { text: 3, image: 1, table: 1, notes: 0 },
+    degraded: [{ type: '批注', count: 1, reason: '批注未导入（仅保留正文）' }],
+    warnings: ['Word 文档按内容流重排为 16:9 幻灯片，不保留原版面（分栏、浮动与字体样式已忽略）'], truncated: false };
+  window.__importDoc = u7ImpDoc('docx');
+  u7ConfirmResult = true;
+  window.__confirmMsgs = [];
+  window.__dialogOpen = 'D:/imports/plan.docx';
+  await HB.onImportKind('docx');
+  await sleep(180);
+  window.__dialogOpen = undefined;
+  var u7ChipsDoc = document.getElementById('import-report-counts').textContent;
+  u7.impDocx = String((window.__importCalls || []).length === 1 && window.__importCalls[0].kind === 'docx'
+    && window.__confirmMsgs.length === 1 && window.__confirmMsgs[0].indexOf('内容流重排') >= 0
+    && !document.getElementById('import-report-dialog').hidden
+    && document.getElementById('import-report-summary').textContent.indexOf('Word（.docx）') >= 0
+    && u7ChipsDoc.indexOf('页 2') >= 0 && u7ChipsDoc.indexOf('备注') < 0
+    && HB.docTabs.length === u7Tabs0 + 2 && HB.getDoc().manifest.title === 'plan'
+    && document.getElementById('import-report-degraded').textContent.indexOf('批注 × 1') >= 0);
+  document.getElementById('btn-import-discard').click();
+  await sleep(90);
+  u7.impDiscard = String(document.getElementById('import-report-dialog').hidden === true
+    && HB.docTabs.length === u7Tabs0 + 1 && HB.getDoc().manifest.doc_id === 'imp-pptx-1'
+    && Array.prototype.some.call(document.querySelectorAll('#toast-stack .toast-item'), function (n) {
+      return (n.textContent || '').indexOf('已丢弃导入的文档') >= 0;
+    }));
+
+  // 13) 导入失败：Toast/状态提示，不新建标签、不弹报告
+  window.__importCalls = [];
+  window.__importFail = '文件超过 50 MB 上限，无法导入';
+  window.__dialogOpen = 'D:/imports/big.pptx';
+  document.getElementById('btn-import-pptx').click();
+  await sleep(200);
+  window.__dialogOpen = undefined;
+  u7.impFail = String((window.__importCalls || []).length === 1
+    && HB.docTabs.length === u7Tabs0 + 1
+    && document.getElementById('import-report-dialog').hidden === true
+    && document.getElementById('doc-status').textContent.indexOf('导入失败') >= 0
+    && Array.prototype.some.call(document.querySelectorAll('#toast-stack .toast-item.fail'), function (n) {
+      return (n.textContent || '').indexOf('导入失败：文件超过 50 MB 上限') >= 0;
+    }));
+  window.__importFail = undefined;
+
+  // 14) 欢迎页「导入文档…」按后缀分派；Esc 关闭报告对话框；关闭标签复原
+  window.__importCalls = [];
+  window.__confirmMsgs = [];
+  window.__importDoc = u7ImpDoc('docx');
+  window.__importReport = { ok: true, file: 'welcome.docx', kind: 'docx', pages: 1,
+    counts: { text: 1, image: 0, table: 0, notes: 0 }, degraded: [], warnings: [], truncated: false };
+  window.__dialogOpen = 'D:/imports/welcome.docx';
+  await HB.onWelcomeImport();
+  await sleep(180);
+  window.__dialogOpen = undefined;
+  var u7Wel = String((window.__importCalls || []).length === 1 && window.__importCalls[0].kind === 'docx'
+    && !document.getElementById('import-report-dialog').hidden
+    && document.getElementById('import-report-degraded').textContent.indexOf('无降级项') >= 0);
+  key('Escape');
+  await sleep(60);
+  var u7Esc = String(document.getElementById('import-report-dialog').hidden === true && HB.docTabs.length === u7Tabs0 + 2);
+  HB.closeTab(HB.getActiveTabId(), true);
+  await sleep(70);
+  u7.welcomeDocx = String(u7Wel === 'true' && u7Esc === 'true' && HB.docTabs.length === u7Tabs0 + 1);
+
+
+
+  // ================= V5 P0：W1 母版版式 / W2 形状组合 / W3 行内富文本 =================
+  var p0 = {};
+  function p0Block(bid, type, rect, content, extra) {
+    return Object.assign({ id: bid, type: type, layer: 'layout', rect: rect, content: content }, extra || {});
+  }
+  var p0Now = '2026-12-19T10:00:00+00:00';
+  window.__docOpenDoc = {
+    manifest: { format: 'hb', format_version: 1, doc_id: 'p0-doc-0001', title: 'P0 测试', canvas: 'slide-16x9',
+      cache_format: 'json', created_at: p0Now, updated_at: p0Now, app_version: '0.0.3',
+      page_size: { id: 'slide-16x9', width_px: 1920, height_px: 1080 } },
+    content: { slides: [
+      { id: 's1', name: 'P0', notes: '', layout_id: 'layout-content', blocks: [
+        p0Block('t1', 'text', { x: 0.06, y: 0.08, w: 0.88, h: 0.14 },
+          { text: '重点结论', style: 'h1', runs: [{ t: '重点', m: { b: true } }, { t: '结论' }] },
+          { placeholder: 'ph-title', rotate: 30, opacity: 0.8 }),
+        p0Block('sh1', 'shape', { x: 0.3, y: 0.35, w: 0.4, h: 0.25 },
+          { shape: 'roundRect', fill: '#B4372A', stroke: { color: '#FFFFFF', width: 2 }, text: { text: '形状文字' } }),
+        p0Block('g1', 'group', { x: 0.1, y: 0.5, w: 0.8, h: 0.3 }, { children: [
+          p0Block('gc1', 'text', { x: 0.12, y: 0.52, w: 0.3, h: 0.1 }, { text: '组内文字', style: 'body' }),
+          p0Block('gc2', 'shape', { x: 0.5, y: 0.55, w: 0.3, h: 0.2 }, { shape: 'ellipse', fill: '#2F5DA8' })
+        ] }),
+        p0Block('img1', 'image', { x: 0.6, y: 0.1, w: 0.3, h: 0.2 },
+          { asset: 'assets/chart1.svg', alt: '图表', crop: { l: 0.1, t: 0, r: 0, b: 0 } }),
+        p0Block('t2', 'text', { x: 0.08, y: 0.24, w: 0.84, h: 0.6 }, { text: '正文占位', style: 'body' }, { placeholder: 'ph-body' })
+      ] },
+      { id: 's2', name: '空白页', notes: '', layout_id: 'layout-blank', blocks: [] }
+    ] },
+    annotations: { rules: [] }, sources: { sources: [] },
+    layout: { theme: 'paper-ink', font: { family: 'system-ui', h1: 48, body: 24 }, grid: { cols: 12, gap: 0.02 },
+      colors: { primary: '#B4372A', text: '#1F2328' }, header: { text: '', show_page: false }, footer: { text: '' } },
+    layouts: {
+      schema: 1,
+      masters: [{ id: 'master-default', name: '默认母版', background: '#FFFFFF', placeholders: [
+        { id: 'ph-title', type: 'title', label: '标题', style: 'h1', rect: { x: 0.1, y: 0.07, w: 0.88, h: 0.16 } },
+        { id: 'ph-body', type: 'body', label: '正文', style: 'body', rect: { x: 0.08, y: 0.24, w: 0.84, h: 0.62 } },
+        { id: 'ph-image', type: 'picture', label: '图片', style: 'body', rect: { x: 0.46, y: 0.18, w: 0.48, h: 0.64 } }
+      ] }],
+      layouts: [
+        { id: 'layout-content', name: '标题和内容', master_id: 'master-default', placeholders: ['ph-title', 'ph-body'] },
+        { id: 'layout-image', name: '图文', master_id: 'master-default', placeholders: ['ph-title', 'ph-body', 'ph-image'] },
+        { id: 'layout-two-col', name: '两栏', master_id: 'master-default', placeholders: ['ph-title', 'ph-left', 'ph-right'] },
+        { id: 'layout-blank', name: '空白', master_id: 'master-default', placeholders: [] }
+      ]
+    },
+    extras: { 'assets/chart1.svg': Array.from(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900"><rect width="1600" height="900" fill="white"/></svg>')) }
+  };
+  await HB.openDocAt('D:/tmp/p0.hb');
+  await sleep(180);
+  var p0Stage = HB.canvas.stage;
+  var p0S1 = HB.getDoc().content.slides[0];
+  p0.opened = String(HB.getDoc().manifest.doc_id === 'p0-doc-0001'
+    && HB.getDoc().manifest.page_size.width_px === 1920 && (HB.getDoc().layouts.masters || []).length === 1);
+  var p0Eff = HB.layouts.effectiveBlock(p0S1.blocks[0]);
+  p0.inherit = String(Math.abs(p0Eff.rect.x - 0.1) < 1e-9 && Math.abs(p0S1.blocks[0].rect.x - 0.06) < 1e-9
+    && p0Eff.content.style === 'h1');
+
+  // W3：runs 渲染 → 选区格式 → 提交后 text 镜像与标记一致
+  var p0Text = p0Stage.querySelector('.hb-block-text .hb-text-inner');
+  var p0Marked = p0Text && p0Text.querySelector('.hb-run[data-run-m]');
+  p0.runsDom = String(p0Text && p0Text.querySelectorAll('.hb-run[data-run-m]').length === 1
+    && p0Text.textContent === '重点结论' && !!p0Marked
+    && JSON.parse(p0Marked.dataset.runM).b === true);
+  HB.editor.startEditing('t1');
+  await sleep(50);
+  var p0Sel = window.getSelection && window.getSelection();
+  if (p0Sel && p0Text) {
+    var p0Range = document.createRange();
+    p0Range.selectNodeContents(p0Text);
+    p0Sel.removeAllRanges(); p0Sel.addRange(p0Range);
+  }
+  p0.inline = String(HB.editor.applyInlineMark({ i: true }));
+  p0Text.dispatchEvent(new Event('blur', { bubbles: true }));
+  await sleep(80);
+  var p0Runs = HB.getDoc().content.slides[0].blocks[0].content.runs;
+  p0.runSaved = String(Array.isArray(p0Runs) && p0Runs.length === 2 && p0Runs[0].m.b === true
+    && p0Runs[0].m.i === true && HB.getDoc().content.slides[0].blocks[0].content.text === '重点结论');
+
+  // W1：换版式 → 空占位提示；母版占位符改动 → 所有页继承
+  p0.change = String(HB.layouts.changeLayout('layout-image')
+    && HB.getDoc().content.slides[0].layout_id === 'layout-image'
+    && p0Stage.querySelectorAll('.hb-ph-hint[data-ph-id="ph-image"]').length === 1);
+  p0.masterEnter = String(HB.layouts.enterMasterView() && !document.getElementById('master-bar').hidden
+    && p0Stage.querySelectorAll('.master-ph').length === 3);
+  document.getElementById('master-ph-select').value = 'ph-title';
+  document.getElementById('master-ph-select').dispatchEvent(new Event('change', { bubbles: true }));
+  document.getElementById('master-ph-x').value = '20';
+  document.getElementById('master-ph-x').dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+  p0.masterEdit = String(Math.abs(HB.getDoc().layouts.masters[0].placeholders[0].rect.x - 0.2) < 1e-9
+    && Math.abs(HB.layouts.effectiveBlock(HB.getDoc().content.slides[0].blocks[0]).rect.x - 0.2) < 1e-9);
+  HB.layouts.exitMasterView();
+  HB.layouts.changeLayout('layout-content');
+
+  // W2：形状 / 组合 / 取消组合 / 旋转手柄 / 裁剪
+  p0.shape = String(!!p0Stage.querySelector('.hb-block-shape[data-shape="roundRect"]')
+    && p0Stage.querySelector('.hb-block-shape .hb-shape-text').textContent.indexOf('形状文字') >= 0
+    && p0Stage.querySelectorAll('.hb-block-group .hb-group-child').length === 2);
+  HB.editor.selectBlock('g1');
+  p0.rotateHandle = String(!!p0Stage.querySelector('.hb-block-group.primary > .hb-rotate'));
+  p0.ungroup = String(HB.ungroupSelected() && HB.getDoc().content.slides[0].blocks.filter(function (b) { return b.type === 'group'; }).length === 0);
+  HB.editor.selectMany(['sh1', 't2']);
+  p0.group = String(HB.groupSelected() && HB.getDoc().content.slides[0].blocks.filter(function (b) { return b.type === 'group'; }).length === 1
+    && HB.getDoc().content.slides[0].blocks.filter(function (b) { return b.type === 'group'; })[0].content.children.length === 2);
+  HB.toggleCrop('img1');
+  await sleep(50);
+  p0.cropMode = String(!!p0Stage.querySelector('.hb-crop-overlay') && HB.isCropping() === 'img1');
+  document.getElementById('crop-l').value = '0.2';
+  document.getElementById('crop-l').dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(60);
+  p0.cropSaved = String(HB.getDoc().content.slides[0].blocks.find(function (b) { return b.id === 'img1'; }).content.crop.l === 0.2);
+  HB.toggleCrop('img1');
+
+  // 导出模型：形状 / 组合 / run 标记 / 裁剪 / 旋转
+  var p0Model = await HB.buildPptxModel();
+  var p0Blocks = p0Model.slides[0].blocks;
+  var p0All = p0Blocks.slice();
+  p0Blocks.forEach(function (b) { (b.children || []).forEach(function (c) { p0All.push(c); }); });
+  p0.export = String(p0All.some(function (b) { return b.kind === 'shape' && b.shape === 'roundRect' && b.rotate === 0; })
+    && p0Blocks.some(function (b) { return b.kind === 'group' && b.children.length === 2; })
+    && p0Blocks.some(function (b) { return b.kind === 'image' && b.crop && b.crop.l === 0.2; })
+    && p0Blocks.some(function (b) {
+      return (b.paragraphs || []).some(function (p) {
+        return (p.runs || []).some(function (r) { return r.italic === true && r.bold === true; });
+      });
+    }));
+  HB.closeTab(HB.getActiveTabId(), true);
+  await sleep(60);
+
+  // 旧用例的当前文档快照（后续 W4–W7 块会切换标签，避免影响旧断言）
+  var legacyChartBlock = document.querySelector('.hb-block-chart') ? 'yes' : 'no';
+  var legacyChartImg = (function () {
+    var im = document.querySelector('.hb-block-chart .hb-img');
+    return im && im.src.indexOf('data:image/svg+xml') === 0 ? 'yes' : 'no';
+  })();
+
+  // ================= V5 W4：主题扩展 / 样式库 / 格式刷 / 查找替换 / 标尺参考线 / 隐藏块 =================
+  var w4 = {};
+  var w4Now = '2026-12-19T11:00:00+00:00';
+  window.__docOpenDoc = {
+    manifest: { format: 'hb', format_version: 1, doc_id: 'w4-doc-0001', title: 'W4 测试', canvas: 'slide-16x9',
+      cache_format: 'json', created_at: w4Now, updated_at: w4Now, app_version: '0.0.3',
+      page_size: { id: 'slide-16x9', width_px: 1920, height_px: 1080 } },
+    content: { slides: [
+      { id: 's1', name: '第一页', notes: '备注含关键词', layout_id: 'layout-blank', blocks: [
+        p0Block('w1', 'text', { x: 0.08, y: 0.08, w: 0.84, h: 0.14 }, { text: '主题标题 关键词', style: 'h1' }),
+        p0Block('w2', 'text', { x: 0.08, y: 0.28, w: 0.84, h: 0.2 }, { text: '正文 关键词 关键词', style: 'body' }),
+        p0Block('w3', 'shape', { x: 0.1, y: 0.6, w: 0.3, h: 0.2 }, { shape: 'rect', fill: '#EEEEEE', text: { text: '底色' } })
+      ] },
+      { id: 's2', name: '第二页', notes: '', layout_id: 'layout-blank', blocks: [
+        p0Block('w4', 'text', { x: 0.08, y: 0.1, w: 0.84, h: 0.2 }, { text: '第二页 关键词', style: 'body' })
+      ] }
+    ] },
+    annotations: { rules: [] }, sources: { sources: [] }, extras: {},
+    layout: { theme: 'paper-ink', grid: { cols: 12, gap: 0.02 },
+      colors: { primary: '#B4372A', text: '#1F2328' }, header: { text: '', show_page: false }, footer: { text: '' } }
+  };
+  await HB.openDocAt('D:/tmp/w4.hb');
+  await sleep(180);
+  var w4Root = document.documentElement;
+  function w4Block(id) {
+    return HB.getDoc().content.slides.reduce(function (acc, sl) { return acc.concat(sl.blocks || []); }, [])
+      .find(function (b) { return b.id === id; });
+  }
+
+  // 主题扩展：配色覆盖 / 中英分设字体 / 渐变背景 → 导出 → 恢复默认
+  HB.theme.palette({ primary: '#123456' });
+  var w4R1 = HB.theme.resolve();
+  var w4Pal = String(w4R1.palette.primary === '#123456'
+    && w4Root.style.getPropertyValue('--doc-primary').trim() === '#123456'
+    && HB.getDoc().layout.theme.palette.primary === '#123456');
+  HB.theme.fonts({ title: { zh: 'serif', en: 'sans' } });
+  var w4R2 = HB.theme.resolve();
+  var w4TitleVar = w4Root.style.getPropertyValue('--doc-title-font');
+  var w4Fonts = String(w4R2.fonts.title.zh === 'serif' && w4R2.fonts.title.en === 'sans'
+    && w4TitleVar.indexOf('Segoe UI') >= 0 && w4TitleVar.indexOf('Noto Serif SC') >= 0);
+  HB.theme.background({ type: 'gradient', angle: 135, stops: ['#FFF4E8', '#F6C7A5'] });
+  var w4BgVar = w4Root.style.getPropertyValue('--doc-bg').trim();
+  var w4BgImg = w4Root.style.getPropertyValue('--doc-bg-image');
+  var w4Bg = String(w4BgVar === '#FFF4E8' && w4BgImg.indexOf('linear-gradient') >= 0
+    && HB.getDoc().layout.canvas.backgroundSpec.type === 'gradient');
+  w4.theme = String(w4Pal === 'true' && w4Fonts === 'true' && w4Bg === 'true');
+
+  var w4Model = await HB.buildPptxModel();
+  var w4Run = w4Model.slides[0].blocks.filter(function (b) {
+    return b.kind === 'text' && b.paragraphs[0].runs[0].text === '主题标题 关键词';
+  })[0].paragraphs[0].runs[0];
+  w4.export = String(w4Run.font === 'Noto Serif SC' && w4Run.color === '123456' && w4Model.slides[0].background === 'FFF4E8');
+
+  HB.theme.reset();
+  var w4R3 = HB.theme.resolve();
+  w4.reset = String(w4R3.id === 'paper-ink' && w4R3.palette.primary === '#B4372A'
+    && w4Root.style.getPropertyValue('--doc-bg').trim() === '#FFFFFF'
+    && Object.keys(HB.getDoc().layout.theme).length === 1);
+
+  // 样式库：文本预设 / 形状预设 / 设为默认 → 新增文本块套用默认样式
+  HB.editor.selectBlock('w2');
+  document.getElementById('style-lib').value = 'quote';
+  var w4Apply1 = HB.styleLibrary.apply();
+  HB.editor.selectBlock('w3');
+  document.getElementById('style-lib').value = 'shape-ocean';
+  var w4Apply2 = HB.styleLibrary.apply();
+  document.getElementById('style-lib').value = 'subtitle';
+  var w4Def = HB.styleLibrary.setDefault();
+  w4.style = String(w4Apply1 && w4Block('w2').content.style === 'quote' && w4Block('w2').content.italic === true
+    && w4Block('w2').content.text === '正文 关键词 关键词'
+    && w4Apply2 && w4Block('w3').content.fill === '#2F5DA8'
+    && w4Def && HB.getDoc().layout.defaultStyles.text === 'subtitle');
+  var w4Count0 = HB.getDoc().content.slides[0].blocks.length;
+  document.getElementById('btn-add-text').click();
+  await sleep(60);
+  var w4Added = HB.getDoc().content.slides[0].blocks[HB.getDoc().content.slides[0].blocks.length - 1];
+  w4.defNew = String(HB.getDoc().content.slides[0].blocks.length === w4Count0 + 1
+    && w4Added.type === 'text' && w4Added.content.style === 'h2');
+
+  // 格式刷：复制标题块格式到正文块，文本不变
+  HB.editor.selectBlock('w1');
+  var w4Copy = HB.formatPainter.copy();
+  HB.editor.selectBlock('w2');
+  var w4Paste = HB.formatPainter.paste();
+  w4.painter = String(w4Copy && w4Paste && w4Block('w2').content.style === 'h1'
+    && w4Block('w2').content.text === '正文 关键词 关键词');
+
+  // 查找替换：Ctrl+F 打开 → 全部页（含备注）命中 → 全部替换
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true }));
+  var w4Fr = HB.findReplace();
+  var w4Open = String(w4Fr.isOpen() && !document.getElementById('find-replace-dialog').hidden);
+  w4Fr.setQuery('关键词');
+  w4Fr.setScope('all');
+  w4Fr.search();
+  var w4HitCount = w4Fr.getHits().length;
+  w4Fr.setReplace('热词');
+  w4Fr.replaceAll();
+  w4.find = String(w4Open && w4HitCount === 5
+    && w4Block('w1').content.text === '主题标题 热词'
+    && w4Block('w2').content.text === '正文 热词 热词'
+    && w4Block('w4').content.text === '第二页 热词'
+    && HB.getDoc().content.slides[0].notes === '备注含热词'
+    && document.getElementById('fr-status').textContent.indexOf('已替换 5 处') >= 0);
+
+  // 带 runs 的块替换 → 清除行内格式并提示；Esc 关闭对话框
+  w4Block('w1').content.runs = [{ t: '主题标题 热词', m: { b: true } }];
+  w4Fr.setQuery('热词');
+  w4Fr.setScope('current');
+  w4Fr.search();
+  w4Fr.setReplace('新词');
+  w4Fr.replaceCurrent();
+  var w4Status = document.getElementById('fr-status').textContent;
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await sleep(40);
+  w4.findRich = String(w4Block('w1').content.text === '主题标题 新词' && !w4Block('w1').content.runs
+    && w4Status.indexOf('行内格式已清除') >= 0
+    && w4Fr.isOpen() === false && document.getElementById('find-replace-dialog').hidden === true);
+
+  // 参考线：添加 / Shift+双击锁定 / 双击删除 / 清空；标尺换算 cm
+  HB.guides.add('v', 0.5);
+  HB.guides.add('h', 0.5);
+  await sleep(40);
+  var w4Layer = HB.guides.layer();
+  var w4G0 = String(HB.guides.list().length === 2 && !!w4Layer
+    && w4Layer.querySelectorAll('.hb-doc-guide.v').length === 1
+    && w4Layer.querySelectorAll('.hb-doc-guide.h').length === 1);
+  w4Layer.querySelector('.hb-doc-guide.v').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true, shiftKey: true }));
+  await sleep(40);
+  var w4Locked = HB.guides.list().some(function (g) { return g.axis === 'v' && g.locked === true; });
+  w4Layer.querySelector('.hb-doc-guide.h').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+  await sleep(40);
+  var w4AfterOps = HB.guides.list();
+  var w4G1 = String(w4Locked && w4AfterOps.length === 1 && w4AfterOps[0].axis === 'v');
+  var w4UnitSel = document.getElementById('ruler-unit');
+  w4UnitSel.value = 'cm';
+  w4UnitSel.dispatchEvent(new Event('change', { bubbles: true }));
+  var w4Cm = String(HB.rulers.getUnit() === 'cm');
+  var w4Cleared = HB.guides.clear();
+  await sleep(30);
+  w4.guides = String(w4G0 === 'true' && w4G1 === 'true' && w4Cleared && HB.guides.list().length === 0);
+  w4.ruler = w4Cm;
+
+  // 隐藏块：不渲染 / 不导出；显示全部恢复
+  HB.editor.selectBlock('w1');
+  var w4HideOk = HB.hideSelectedBlocks();
+  await sleep(50);
+  var w4HiddenModel = await HB.buildPptxModel();
+  var w4StillRendered = !!HB.canvas.stage.querySelector('[data-block-id="w1"]');
+  var w4InExport = w4HiddenModel.slides[0].blocks.some(function (b) {
+    return b.kind === 'text' && b.paragraphs[0].runs[0].text === '主题标题 新词';
+  });
+  var w4HiddenFlag = w4Block('w1').hidden === true;
+  var w4Restored = HB.showAllBlocks();
+  await sleep(50);
+  var w4RestoredFlag = w4Block('w1').hidden === undefined;
+  var w4BackDom = !!HB.canvas.stage.querySelector('[data-block-id="w1"]');
+  w4.hide = String(w4HideOk && w4HiddenFlag && !w4StillRendered && !w4InExport
+    && w4Restored && w4RestoredFlag && w4BackDom);
+  w4.hideDetail = [w4HideOk, w4HiddenFlag, w4StillRendered, w4InExport, w4Restored, w4RestoredFlag, w4BackDom].join('|');
+
+  HB.closeTab(HB.getActiveTabId(), true);
+  await sleep(60);
+
+  // ================= V5 W5：图表类型/选项 / 内嵌数据源 / 表格编辑 =================
+  var w5 = {};
+  var w5Now = '2026-12-19T12:00:00+00:00';
+  function w5Enc(obj) { return Array.from(new TextEncoder().encode(JSON.stringify(obj))); }
+  window.__docOpenDoc = {
+    manifest: { format: 'hb', format_version: 1, doc_id: 'w5-doc-0001', title: 'W5 测试', canvas: 'slide-16x9',
+      cache_format: 'json', created_at: w5Now, updated_at: w5Now, app_version: '0.0.3',
+      page_size: { id: 'slide-16x9', width_px: 1920, height_px: 1080 } },
+    content: { slides: [
+      { id: 's1', name: '第一页', notes: '', layout_id: 'layout-blank', blocks: [
+        { id: 'ch1', type: 'chart', layer: 'data', rect: { x: 0.08, y: 0.1, w: 0.84, h: 0.5 },
+          content: { asset: 'assets/c1.svg', chart_type: 'bar', label_column: 'region', value_column: 'revenue', title: '' },
+          binding: { source: 'src1', script: '', output: 'assets/c1.svg', refresh: 'watch' } },
+        { id: 'tblS', type: 'table', layer: 'data', rect: { x: 0.08, y: 0.62, w: 0.84, h: 0.3 },
+          content: { mode: 'static', columns: ['名称', '数量'], rows: [{ '名称': '甲', '数量': '1' }, { '名称': '乙', '数量': '2' }],
+            max_rows: 20, show_header: true, zebra: true, density: 'normal', title: '' },
+          binding: { source: 'src1', script: '', output: '', refresh: 'on_source_change' } }
+      ] }
+    ] },
+    annotations: { rules: [] },
+    sources: { sources: [{ id: 'src1', name: '示例', type: 'csv', path: 'D:/data.csv', encoding: 'utf-8-sig',
+      checksum_sha256: 'x', watch: false, last_loaded: '', cache: 'cache/src1.json' }] },
+    extras: {
+      'assets/c1.svg': w5Enc('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900"><rect width="1600" height="900" fill="white"/></svg>'),
+      'cache/src1.json': w5Enc({ source_id: 'src1', columns: ['region', 'revenue', 'profit'],
+        rows: [['华东', 120, 30], ['华南', 80, 20], ['华北', 60, 15]], row_count: 3 })
+    },
+    layout: { theme: 'paper-ink', grid: { cols: 12, gap: 0.02 },
+      colors: { primary: '#B4372A', text: '#1F2328' }, header: { text: '', show_page: false }, footer: { text: '' } }
+  };
+  await HB.openDocAt('D:/tmp/w5.hb');
+  await sleep(180);
+
+  // 图表选项：类型/次值列/数据标签写入 options 并随刷新传给管线
+  HB.editor.selectBlock('ch1');
+  await sleep(50);
+  document.getElementById('opt-chart-type').value = 'pie';
+  document.getElementById('opt-chart-type').dispatchEvent(new Event('change', { bubbles: true }));
+  document.getElementById('opt-chart-value2').value = 'profit';
+  document.getElementById('opt-chart-value2').dispatchEvent(new Event('change', { bubbles: true }));
+  document.getElementById('opt-chart-labels').checked = true;
+  document.getElementById('opt-chart-labels').dispatchEvent(new Event('change', { bubbles: true }));
+  document.getElementById('opt-chart-ref').value = '90';
+  document.getElementById('opt-chart-ref').dispatchEvent(new Event('change', { bubbles: true }));
+  await sleep(40);
+  var w5Ch = HB.getDoc().content.slides[0].blocks.find(function (b) { return b.id === 'ch1'; });
+  window.__refreshArgs = null;
+  await HB.refreshChartBlock(w5Ch);
+  await sleep(40);
+  var w5Args = window.__refreshArgs || {};
+  w5.chart = String(HB.getDoc().content.slides[0].blocks.find(function (b) { return b.id === 'ch1'; }).content.chart_type === 'pie'
+    && w5Ch.content.options && w5Ch.content.options.data_labels === true
+    && w5Ch.content.options.second_column === 'profit'
+    && w5Ch.content.options.ref_line === 90
+    && w5Args.chartType === 'pie'
+    && w5Args.chartOptions && w5Args.chartOptions.data_labels === true
+    && Array.isArray(w5Args.valueColumns) && w5Args.valueColumns.join('+') === 'revenue+profit');
+
+  // v0.0.3 #8-B：内嵌数据表（type=inline）可出图——inlineCacheJson 透传给管线、不再被拒
+  var inlineDoc = HB.getDoc();
+  var src1 = inlineDoc.sources.sources.filter(function (s) { return s.id === 'src1'; })[0];
+  var origType = src1.type, origPath = src1.path;
+  src1.type = 'inline'; src1.path = '';
+  var inlineCh = inlineDoc.content.slides[0].blocks.find(function (b) { return b.id === 'ch1'; });
+  window.__refreshArgs = null;
+  var inlineRes = await HB.refreshChartBlock(inlineCh);
+  await sleep(40);
+  var ia = window.__refreshArgs || {};
+  w5.inlineChart = (inlineRes && inlineRes.ok !== false &&
+    typeof ia.inlineCacheJson === 'string' && ia.inlineCacheJson.indexOf('"region"') >= 0 &&
+    ia.sourcePath === '' && ia.sourceId === 'src1') ? 'yes' : 'no';
+  src1.type = origType; src1.path = origPath; // 恢复，避免影响后续断言
+
+  // 静态表：单元格 DOM 就地编辑 + 加行/加列/删行/删列/只读
+  HB.editor.selectBlock('tblS');
+  await sleep(50);
+  var w5Td = HB.canvas.stage.querySelector('[data-block-id="tblS"] td[data-col="名称"][data-row-index="0"]');
+  var w5CellEditable = !!(w5Td && w5Td.contentEditable === 'true' && w5Td.classList.contains('hb-cell-edit'));
+  if (w5Td) {
+    w5Td.textContent = '手改';
+    w5Td.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+  }
+  await sleep(40);
+  var w5Static = HB.getDoc().content.slides[0].blocks.find(function (b) { return b.id === 'tblS'; });
+  var w5CellSaved = w5Static.content.rows[0]['名称'] === '手改';
+  var w5AddRow = HB.tableEdit.addRow('tblS') && w5Static.content.rows.length === 3;
+  var w5AddCol = HB.tableEdit.addColumn('tblS') && w5Static.content.columns.length === 3
+    && w5Static.content.columns[2] === '列3' && Object.prototype.hasOwnProperty.call(w5Static.content.rows[0], '列3');
+  var w5DelRow = HB.tableEdit.removeRow('tblS') && w5Static.content.rows.length === 2;
+  var w5DelCol = HB.tableEdit.removeColumn('tblS') && w5Static.content.columns.length === 2
+    && !Object.prototype.hasOwnProperty.call(w5Static.content.rows[0], '列3');
+  HB.tableEdit.setReadonly('tblS', true);
+  await sleep(40);
+  var w5Readonly = w5Static.content.readonly === true
+    && !HB.canvas.stage.querySelector('[data-block-id="tblS"] td[contenteditable="true"]');
+  HB.tableEdit.setReadonly('tblS', false);
+  await sleep(40);
+  w5.table = String(w5CellEditable && w5CellSaved && w5AddRow && w5AddCol && w5DelRow && w5DelCol && w5Readonly
+    && !!HB.canvas.stage.querySelector('[data-block-id="tblS"] td[contenteditable="true"]'));
+
+  // 内嵌数据表：新建源 → 表格块绑定 → 编辑单元格写回缓存快照
+  var w5Sid = await HB.addInlineSource();
+  var w5Doc = HB.getDoc();
+  var w5Src = (w5Doc.sources.sources || []).find(function (s) { return s.id === w5Sid; });
+  var w5InlineAdded = !!(w5Sid && w5Src && w5Src.type === 'inline' && w5Doc.extras['cache/' + w5Sid + '.json']);
+  if (w5Sid) {
+    w5Doc.content.slides[0].blocks.push({
+      id: 'tblI', type: 'table', layer: 'data', rect: { x: 0.08, y: 0.5, w: 0.5, h: 0.35 },
+      content: { mode: 'source', columns: [], max_rows: 20, show_header: true, zebra: true, density: 'normal', title: '' },
+      binding: { source: w5Sid, script: '', output: '', refresh: 'on_source_change' }
+    });
+    HB.canvas.render();
+    HB.editor.selectBlock('tblI');
+    await sleep(60);
+  }
+  var w5InlineCell = HB.canvas.stage.querySelector('[data-block-id="tblI"] td[data-col="数值"][data-row-index="0"]');
+  var w5InlineEditable = !!(w5InlineCell && w5InlineCell.contentEditable === 'true');
+  HB.tableEdit.setCell('tblI', 0, '数值', '999');
+  await sleep(40);
+  var w5Cache = JSON.parse(new TextDecoder('utf-8').decode(new Uint8Array(w5Doc.extras['cache/' + w5Sid + '.json'])));
+  var w5InlineShown = (HB.canvas.stage.querySelector('[data-block-id="tblI"] td[data-col="数值"][data-row-index="0"]') || {}).textContent === '999';
+  w5.inline = String(w5InlineAdded && w5InlineEditable && w5Cache.rows[0][1] === '999' && w5InlineShown);
+
+  HB.closeTab(HB.getActiveTabId(), true);
+  await sleep(60);
+
+  // ================= V5 W6/W7：A4 / 隐藏页 / 节 / 浏览视图 / 链接 / 切换与动画 / 排练计时 =================
+  var w6 = {};
+  var w6Now = '2026-12-19T13:00:00+00:00';
+  window.__docOpenDoc = {
+    manifest: { format: 'hb', format_version: 1, doc_id: 'w6-doc-0001', title: 'W6 测试', canvas: 'print-a4',
+      cache_format: 'json', created_at: w6Now, updated_at: w6Now, app_version: '0.0.3',
+      page_size: { id: 'a4-portrait', width_px: 1240, height_px: 1754 } },
+    content: { slides: [
+      { id: 's1', name: '封面', notes: '', layout_id: 'layout-blank', section: '开场', transition: { type: 'fade', durationMs: 300 },
+        blocks: [
+          { id: 't1', type: 'text', layer: 'layout', rect: { x: 0.08, y: 0.08, w: 0.84, h: 0.12 },
+            content: { text: '标题一', style: 'h1' }, animations: [{ type: 'fade-in', trigger: 'on-click', durationMs: 200 }] },
+          { id: 't2', type: 'text', layer: 'layout', rect: { x: 0.08, y: 0.24, w: 0.84, h: 0.2 },
+            content: { text: '正文一', style: 'body' }, animations: [{ type: 'zoom-in', trigger: 'on-click', order: 2, durationMs: 200 }] }
+        ] },
+      { id: 's2', name: '隐藏页', notes: '', layout_id: 'layout-blank', section: '交付', hidden: true,
+        blocks: [{ id: 't3', type: 'text', layer: 'layout', rect: { x: 0.08, y: 0.1, w: 0.84, h: 0.2 },
+          content: { text: '隐藏页正文', style: 'body' } }] },
+      { id: 's3', name: '末页', notes: '', layout_id: 'layout-blank', section: '交付',
+        transition: { type: 'fade', durationMs: 250, advanceMs: 220 },
+        blocks: [{ id: 't4', type: 'text', layer: 'layout', rect: { x: 0.08, y: 0.1, w: 0.84, h: 0.2 },
+          content: { text: '末页正文', style: 'body' } }] }
+    ] },
+    annotations: { rules: [] }, sources: { sources: [] }, extras: {},
+    layout: { theme: 'paper-ink', grid: { cols: 12, gap: 0.02 },
+      colors: { primary: '#B4372A', text: '#1F2328' }, header: { text: '', show_page: false }, footer: { text: '' } }
+  };
+  await HB.openDocAt('D:/tmp/w6.hb');
+  await sleep(180);
+
+  // A4 形态：画布逻辑尺寸 / 打印页尺寸与动态 @page / 导出跳过隐藏页
+  var w6Page = HB.slideOps.pageSize();
+  w6.a4 = String(w6Page.width_px === 1240 && w6Page.height_px === 1754 && HB.slideOps.isA4()
+    && HB.canvas.stage.style.width === '1240px'
+    && HB.canvas.slide.classList.contains('page-a4'));
+  var w6Doc = HB.getDoc();
+  var w6Pages = expMod.buildPrintRoot(w6Doc, HB.getDataView(), {});
+  var w6PageEl = document.querySelector('#print-root .print-page');
+  var w6Style = document.getElementById('hb-page-style');
+  w6.print = String(w6Pages === 2 && w6PageEl && w6PageEl.style.width === '210mm'
+    && w6Style && w6Style.textContent.indexOf('210mm 297mm') >= 0);
+  var w6Model = await HB.buildPptxModel();
+  var w6ModelAll = await HB.buildPptxModel({ includeHidden: true });
+  w6.export = String(w6Model.slides.length === 2 && w6ModelAll.slides.length === 3);
+
+  // 隐藏页切换 / 节分组
+  var w6Vis0 = HB.slideOps.visibleIndexes().join(',') === '0,2' && HB.slideOps.nextVisible(0, 1) === 2;
+  HB.slideOps.toggleHidden(1);
+  await sleep(40);
+  var w6Vis1 = HB.slideOps.visibleIndexes().join(',') === '0,1,2';
+  HB.slideOps.toggleHidden(1);
+  await sleep(40);
+  var w6Vis2 = HB.slideOps.visibleIndexes().join(',') === '0,2';
+  var w6Secs = HB.slideOps.sections().map(function (g) { return g.name + ':' + g.indexes.join('.'); }).join('|');
+  w6.hidden = String(w6Vis0 && w6Vis1 && w6Vis2 && w6Secs === '开场:0|交付:1.2');
+
+  // 浏览视图：卡片/隐藏徽标/Esc 关闭
+  HB.browse.open();
+  await sleep(60);
+  var w6El = document.getElementById('browse-view');
+  var w6Cards = w6El ? w6El.querySelectorAll('.browse-card').length : 0;
+  var w6HiddenBadge = w6El ? w6El.querySelectorAll('.browse-card.hidden-slide .browse-badge').length : 0;
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await sleep(40);
+  document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  await sleep(40);
+  w6.browse = String(w6Cards === 3 && w6HiddenBadge >= 1 && w6El.hidden === true);
+
+  // 演示：切换类 / 点击动画分步 / 跳过隐藏页
+  HB.canvas.goto(0);
+  await sleep(40);
+  HB.presenter.open();
+  await sleep(100);
+  var w6Pane = document.querySelector('#present-root .present-stage .hb-slide');
+  var w6TransOn = !!(w6Pane && w6Pane.classList.contains('trans-fade'));
+  var w6A0 = HB.presenter.getState().animClicks;
+  HB.presenter.next();
+  await sleep(30);
+  var w6A1 = HB.presenter.getState().animClicks;
+  HB.presenter.next();
+  await sleep(30);
+  var w6A2 = HB.presenter.getState().animClicks;
+  var w6IdxBefore = HB.presenter.getIndex();
+  HB.presenter.next();
+  await sleep(30);
+  var w6IdxAfter = HB.presenter.getIndex();
+  w6.anim = String(w6A0 === 2 && w6A1 === 1 && w6A2 === 0 && w6IdxBefore === 0 && w6IdxAfter === 2);
+  w6.trans = String(w6TransOn);
+
+  // 链接：slide 跳转 / action 上一页回可见页 / 下一页跳过隐藏页
+  var w6L1 = HB.presenter.followLink('slide', '3');
+  await sleep(20);
+  var w6I1 = HB.presenter.getIndex();
+  var w6L2 = HB.presenter.followLink('action', 'prev');
+  await sleep(20);
+  var w6I2 = HB.presenter.getIndex();
+  var w6L3 = HB.presenter.followLink('action', 'next');
+  await sleep(20);
+  var w6I3 = HB.presenter.getIndex();
+  w6.links = String(w6L1 && w6I1 === 2 && w6L2 && w6I2 === 0 && w6L3 && w6I3 === 2);
+
+  // 自动换片（末页 advanceMs=220 → 回到首个可见页）与排练计时
+  await sleep(380);
+  var w6AutoIdx = HB.presenter.getIndex();
+  HB.presenter.startRehearsal();
+  await sleep(60);
+  var w6Reh = HB.presenter.stopRehearsal();
+  w6.auto = String(w6AutoIdx === 0);
+  w6.rehearsal = String(w6Reh.ok === true && w6Reh.times && typeof w6Reh.times.s1 === 'number');
+  HB.presenter.close();
+  await sleep(60);
+  w6.closed = String(HB.presenter.isOpen() === false);
+
+  HB.closeTab(HB.getActiveTabId(), true);
+  await sleep(60);
+
+  // ================= V5 W8：包内脚本安全提示 =================
+  var w8 = {};
+  var w8Now = '2026-12-19T14:00:00+00:00';
+  function w8Enc(t) { return Array.from(new TextEncoder().encode(t)); }
+  window.__docOpenDoc = {
+    manifest: { format: 'hb', format_version: 1, doc_id: 'w8-doc-0001', title: 'W8 测试', canvas: 'slide-16x9',
+      cache_format: 'json', created_at: w8Now, updated_at: w8Now, app_version: '0.0.3',
+      page_size: { id: 'slide-16x9', width_px: 1920, height_px: 1080 } },
+    content: { slides: [
+      { id: 's1', name: '第一页', notes: '', layout_id: 'layout-blank', blocks: [
+        { id: 'chx', type: 'chart', layer: 'data', rect: { x: 0.08, y: 0.1, w: 0.84, h: 0.5 },
+          content: { asset: 'assets/cx.svg', chart_type: 'bar', label_column: 'region', value_column: 'revenue', title: '' },
+          binding: { source: 'src1', script: 'scripts/custom.py', output: 'assets/cx.svg', refresh: 'watch' } },
+        { id: 'chy', type: 'chart', layer: 'data', rect: { x: 0.08, y: 0.62, w: 0.84, h: 0.3 },
+          content: { asset: 'assets/cy.svg', chart_type: 'bar', label_column: 'region', value_column: 'revenue', title: '' },
+          binding: { source: 'src1', script: 'scripts/bar.py', output: 'assets/cy.svg', refresh: 'watch' } }
+      ] }
+    ] },
+    annotations: { rules: [] },
+    sources: { sources: [{ id: 'src1', name: '示例', type: 'csv', path: 'D:/data.csv', encoding: 'utf-8-sig',
+      checksum_sha256: 'x', watch: false, last_loaded: '', cache: 'cache/src1.json' }] },
+    extras: {
+      'assets/cx.svg': w8Enc('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900"></svg>'),
+      'assets/cy.svg': w8Enc('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900"></svg>'),
+      'cache/src1.json': w8Enc(JSON.stringify({ source_id: 'src1', columns: ['region', 'revenue'], rows: [['华东', 120]], row_count: 1 })),
+      'scripts/custom.py': w8Enc('print("custom")'),
+      'scripts/bar.py': w8Enc('# builtin bar')
+    },
+    layout: { theme: 'paper-ink', grid: { cols: 12, gap: 0.02 },
+      colors: { primary: '#B4372A', text: '#1F2328' }, header: { text: '', show_page: false }, footer: { text: '' } }
+  };
+  await HB.openDocAt('D:/tmp/w8.hb');
+  await sleep(180);
+  var w8Calls = [];
+  var w8OrigConfirm = window.confirm;
+  var w8Allow = false;
+  window.confirm = function (m) { w8Calls.push(String(m)); return w8Allow; };
+  function w8Block(id) { return HB.getDoc().content.slides[0].blocks.find(function (b) { return b.id === id; }); }
+  window.__refreshArgs = null;
+  var w8Deny = await HB.refreshChartBlock(w8Block('chx'));
+  await sleep(40);
+  var w8DenyOk = !!(w8Deny && w8Deny.cancelled && window.__refreshArgs === null
+    && w8Calls.length === 1 && w8Calls[0].indexOf('scripts/custom.py') >= 0
+    && document.getElementById('doc-status').textContent.indexOf('取消') >= 0);
+  w8Allow = true;
+  window.__refreshArgs = null;
+  var w8AllowRes = await HB.refreshChartBlock(w8Block('chx'));
+  await sleep(40);
+  var w8AllowOk = !!(w8AllowRes && w8AllowRes.ok && window.__refreshArgs && window.__refreshArgs.script === 'scripts/custom.py'
+    && w8Calls.length === 2 && w8Calls[1].indexOf('scripts/custom.py') >= 0);
+  window.__refreshArgs = null;
+  var w8BuiltinRes = await HB.refreshChartBlock(w8Block('chy'));
+  await sleep(40);
+  var w8BuiltinOk = !!(w8BuiltinRes && w8BuiltinRes.ok && window.__refreshArgs && window.__refreshArgs.script === 'scripts/bar.py'
+    && w8Calls.length === 2);
+  // v0.0.3 #8-B3：非内置脚本含敏感调用 → 确认框追加静态扫描提示
+  var secDoc = HB.getDoc();
+  secDoc.extras['scripts/risky.py'] = w8Enc('import requests\nopen("D:/secrets.txt", "r")\nsubprocess.run("x")');
+  var secBlock = w8Block('chx');
+  var secOrigScript = secBlock.binding.script;
+  secBlock.binding.script = 'scripts/risky.py';
+  w8Calls.length = 0; w8Allow = false;
+  await HB.refreshChartBlock(secBlock);
+  await sleep(40);
+  w8.scanRisk = (w8Calls.length === 1 && w8Calls[0].indexOf('敏感调用') >= 0 &&
+    w8Calls[0].indexOf('requests') >= 0) ? 'yes' : 'no';
+  secBlock.binding.script = secOrigScript;
+  window.confirm = w8OrigConfirm;
+  w8.script = String(w8DenyOk && w8AllowOk && w8BuiltinOk);
+  w8.detail = [w8DenyOk, w8AllowOk, w8BuiltinOk, w8Calls.length, String(!!w8Deny), String(!!w8AllowRes), String(!!w8BuiltinRes)].join('|');
+  // W8 无头 PDF：导出中心优先直出，失败回退 window.print
+  window.__pdfFail = '';
+  window.__pdfArgs = null;
+  window.__hbExport.open();
+  window.__hbExport.setFormat('pdf');
+  document.getElementById('ex-path').value = 'D:/tmp/w8-out.pdf';
+  await window.__hbExport.run();
+  await sleep(120);
+  var w8PdfStatus = document.getElementById('doc-status').textContent;
+  var w8PdfOk = !!(window.__pdfArgs && window.__pdfArgs.path === 'D:/tmp/w8-out.pdf'
+    && w8PdfStatus.indexOf('已导出') >= 0 && w8PdfStatus.indexOf('PDF') >= 0);
+  var w8Printed = 0;
+  var w8OrigPrint = window.print;
+  window.print = function () { w8Printed++; };
+  window.__pdfFail = '模拟无头失败';
+  window.__pdfArgs = null;
+  window.__hbExport.open();
+  window.__hbExport.setFormat('pdf');
+  document.getElementById('ex-path').value = 'D:/tmp/w8-fallback.pdf';
+  await window.__hbExport.run();
+  await sleep(120);
+  var w8FbStatus = document.getElementById('doc-status').textContent;
+  var w8FallbackOk = !!(window.__pdfArgs && w8Printed === 1 && w8FbStatus.indexOf('已回退系统打印') >= 0);
+  window.print = w8OrigPrint;
+  window.__pdfFail = '';
+  w8.pdf = String(w8PdfOk && w8FallbackOk);
+  w8.pdfDetail = [w8PdfOk, w8FallbackOk, w8Printed, String(!!window.__pdfArgs), w8PdfStatus.slice(0, 40), w8FbStatus.slice(0, 60)].join('|');
+  HB.closeTab(HB.getActiveTabId(), true);
+  await sleep(60);
+
   r.setAttribute('data-r', [
+    'w8Script:' + w8.script,
+    'v030ScanRisk:' + w8.scanRisk,
+    'w8Detail:' + w8.detail,
+    'w8Pdf:' + w8.pdf,
+    'w8PdfDetail:' + w8.pdfDetail,
+    'w6A4:' + w6.a4,
+    'w6Print:' + w6.print,
+    'w6Export:' + w6.export,
+    'w6Hidden:' + w6.hidden,
+    'w6Browse:' + w6.browse,
+    'w6Anim:' + w6.anim,
+    'w6Trans:' + w6.trans,
+    'w6Links:' + w6.links,
+    'w6Auto:' + w6.auto,
+    'w6Reh:' + w6.rehearsal,
+    'w6Closed:' + w6.closed,
+    'w5Chart:' + w5.chart,
+    'v030InlineChart:' + w5.inlineChart,
+    'w5Table:' + w5.table,
+    'w5Inline:' + w5.inline,
+    'w4Theme:' + w4.theme,
+    'w4Export:' + w4.export,
+    'w4Reset:' + w4.reset,
+    'w4Style:' + w4.style,
+    'w4DefNew:' + w4.defNew,
+    'w4Painter:' + w4.painter,
+    'w4Find:' + w4.find,
+    'w4FindRich:' + w4.findRich,
+    'w4Guides:' + w4.guides,
+    'w4Ruler:' + w4.ruler,
+    'w4Hide:' + w4.hide,
+    'w4HideDetail:' + w4.hideDetail,
+    'p0Opened:' + p0.opened,
+    'p0Inherit:' + p0.inherit,
+    'p0RunsDom:' + p0.runsDom,
+    'p0Inline:' + p0.inline,
+    'p0RunSaved:' + p0.runSaved,
+    'p0Change:' + p0.change,
+    'p0MasterEnter:' + p0.masterEnter,
+    'p0MasterEdit:' + p0.masterEdit,
+    'p0Shape:' + p0.shape,
+    'p0RotateHandle:' + p0.rotateHandle,
+    'p0Ungroup:' + p0.ungroup,
+    'p0Group:' + p0.group,
+    'p0CropMode:' + p0.cropMode,
+    'p0CropSaved:' + p0.cropSaved,
+    'p0Export:' + p0.export,
     'errs:' + window.__errs.length,
     'errDetail:' + (window.__errs.join('|') || 'none'),
     'stage:' + (stage ? 'yes' : 'no'),
@@ -1548,11 +3081,8 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
     'importBtn:' + (document.getElementById('btn-import-image') ? 'yes' : 'no'),
     'leftPanel:' + (document.querySelector('.left .slide-list') ? 'yes' : 'no'),
     'outline:' + (document.getElementById('outline-list') ? 'yes' : 'no'),
-    'chartBlock:' + (document.querySelector('.hb-block-chart') ? 'yes' : 'no'),
-    'chartImg:' + (function () {
-      var im = document.querySelector('.hb-block-chart .hb-img');
-      return im && im.src.indexOf('data:image/svg+xml') === 0 ? 'yes' : 'no';
-    })(),
+    'chartBlock:' + legacyChartBlock,
+    'chartImg:' + legacyChartImg,
     'imgSelCount:' + selectedImport.count,
     'imgSelData:' + selectedImport.dataSrc,
     'imgSelRendered:' + selectedImport.rendered,
@@ -1666,6 +3196,14 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
     'u1PaneScript:' + u1.paneScript,
     'u1PaneCollapsed:' + u1.paneCollapsed,
     'u1PaneProps:' + u1.paneProps,
+    'u1V030TabAddFollows:' + u1.v030TabAddFollows,
+    'u1V030RibbonWrap:' + u1.v030RibbonWrap,
+    'u1V030StructPane:' + u1.v030StructPane,
+    'u1V030HistPane:' + u1.v030HistPane,
+    'u1V030HistAlt7:' + u1.v030HistAlt7,
+    'u1V030MasterBarTop:' + u1.v030MasterBarTop,
+    'u1V030ScriptFloat:' + u1.v030ScriptFloat,
+    'u1V030ImagePaste:' + u1.v030ImagePaste,
     'u1RibbonCmd:' + u1.ribbonCmd,
     'u1OutlineTab:' + u1.outlineTab,
     'u1SlidesTabBack:' + u1.slidesTabBack,
@@ -1707,6 +3245,10 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
     'u2UndoClean:' + u2.undoClean,
     'u2RedoCount:' + u2.redoCount,
     'u2UndoAgain:' + u2.undoAgain,
+    'u2HistItemCount:' + u2.histItemCount,
+    'u2HistBtnExists:' + u2.histBtnExists,
+    'u2HistUndoJump:' + u2.histUndoJump,
+    'u2HistRedoJump:' + u2.histRedoJump,
     'u2MiniVisible:' + u2.miniVisible,
     'u2MiniStyle:' + u2.miniStyle,
     'u2BoldClass:' + u2.boldClass,
@@ -1806,6 +3348,11 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
     'u3CellTag:' + u3.cellTag,
     'u3RuleDisabled:' + u3.ruleDisabled,
     'u3RuleEnabled:' + u3.ruleEnabled,
+    'v030ApplySwitch:' + u3.v030ApplySwitch,
+    'v030TextRule:' + u3.v030TextRule,
+    'v030RegexMiss:' + u3.v030RegexMiss,
+    'v030ImageRule:' + u3.v030ImageRule,
+    'v030LayerOrder:' + u3.v030LayerOrder,
     'u3TableErrKeep:' + u3.tableErrKeep,
     'u3TableErrRecover:' + u3.tableErrRecover,
     'u3ExportTable:' + u3.exportTable,
@@ -1814,6 +3361,10 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
     'u3SrcSnapshot:' + u3.srcSnapshot,
     'u3SrcWatch:' + u3.srcWatch,
     'u3SrcSnapshotRefresh:' + u3.srcSnapshotRefresh,
+    'v030MgrTitle:' + u3.v030MgrTitle,
+    'v030Outputs:' + u3.v030Outputs,
+    'v030Locate:' + u3.v030Locate,
+    'v030ScriptList:' + u3.v030ScriptList,
     // ---- U4 ----
     'u4TplCards:' + u4.tplCards,
     'u4ObVisible:' + u4.obVisible,
@@ -1856,7 +3407,115 @@ function keyMod(k, opts) { document.body.dispatchEvent(new KeyboardEvent('keydow
     'u5JumpPage:' + u5.jumpPage,
     'u5NotesSize:' + u5.notesSize,
     'u5PresentClosed:' + u5.presentClosed,
-    'u5SpeakerOn:' + u5.speakerOn
+    'u5SpeakerOn:' + u5.speakerOn,
+    // ---- U6 ----
+    'u6Open:' + u6.open,
+    'u6InputFocus:' + u6.inputFocus,
+    'u6ItemCount:' + u6.itemCount,
+    'u6HasCats:' + u6.hasCats,
+    'u6CmdCount:' + u6.cmdCount,
+    'u6Kinds:' + u6.kinds,
+    'u6Pinyin:' + u6.pinyin,
+    'u6Pinyin2:' + u6.pinyin2,
+    'u6PageHit:' + u6.pageHit,
+    'u6PageJump:' + u6.pageJump,
+    'u6ClosedByExec:' + u6.closedByExec,
+    'u6TabCat:' + u6.tabCat,
+    'u6TabCatBack:' + u6.tabCatBack,
+    'u6BlockHit:' + u6.blockHit,
+    'u6BlockSelect:' + u6.blockSelect,
+    'u6A11yLabel:' + u6.a11yLabel,
+    'u6A11yRole:' + u6.a11yRole,
+    'u6SrStatus:' + u6.srStatus,
+    'u6EmptyShown:' + u6.emptyShown,
+    'u6EscClosed:' + u6.escClosed,
+    'u6ScOpen:' + u6.scOpen,
+    'u6ScGroups:' + u6.scGroups,
+    'u6ScRows:' + u6.scRows,
+    'u6ScClosed:' + u6.scClosed,
+    'u6RibbonCollapsed:' + u6.ribbonCollapsed,
+    'u6RibbonRestored:' + u6.ribbonRestored,
+    'u6PaneAnnot:' + u6.paneAnnot,
+    'u6PaneProps:' + u6.paneProps,
+    'u6FocusOn:' + u6.focusOn,
+    'u6FocusCanvasKept:' + u6.focusCanvasKept,
+    'u6FocusOff:' + u6.focusOff,
+    'u6RulerOn:' + u6.rulerOn,
+    'u6RulerTicks:' + u6.rulerTicks,
+    'u6RulerMajor:' + u6.rulerMajor,
+    'u6RulerLabels:' + u6.rulerLabels,
+    'u6RulerPos:' + u6.rulerPos,
+    'u6RulerSaved:' + u6.rulerSaved,
+    'u6RulerOff:' + u6.rulerOff,
+    'u6GridOn:' + u6.gridOn,
+    'u6GridOff:' + u6.gridOff,
+    'u6ToastCount:' + u6.toastCount,
+    'u6ToastRole:' + u6.toastRole,
+    'u6ToastAction:' + u6.toastAction,
+    'u6ToastCleared:' + u6.toastCleared,
+    'u6SaveBanner:' + u6.saveBanner,
+    'u6BannerSingle:' + u6.bannerSingle,
+    'u6BannerRemoved:' + u6.bannerRemoved,
+    'u6TickSaved:' + u6.tickSaved,
+    'u6TickCalls:' + u6.tickCalls,
+    'u6TickDoc:' + u6.tickDoc,
+    'u6TickOff:' + u6.tickOff,
+    'u6RecBanner:' + u6.recBanner,
+    'u6RecRestored:' + u6.recRestored,
+    'u6RecDirty:' + u6.recDirty,
+    'u6RecHash:' + u6.recHash,
+    'u6RecBannerGone:' + u6.recBannerGone,
+    'u6RecDiscard:' + u6.recDiscard,
+    'u6SaveOk:' + u6.saveOk,
+    'u6SaveToast:' + u6.saveToast,
+    'u6SaveDiscard:' + u6.saveDiscard,
+    'u6TbOn:' + u6.tbOn,
+    'u6TbInvoke:' + u6.tbInvoke,
+    'u6TbWinCalls:' + u6.tbWinCalls,
+    'u6TbSaved:' + u6.tbSaved,
+    'u6TbFail:' + u6.tbFail,
+    'u6Virtual:' + u6.virtual,
+    'u6VirtualTail:' + u6.virtualTail,
+    // ---- U7 ----
+    'u7Opened:' + u7.opened,
+    'u7PaneRefs:' + u7.paneRefs,
+    'u7Empty:' + u7.empty,
+    'u7RawEmpty:' + u7.rawEmpty,
+    'u7SyncOk:' + u7.syncOk,
+    'u7SyncToast:' + u7.syncToast,
+    'u7Sups:' + u7.sups,
+    'u7MissingText:' + u7.missingText,
+    'u7RawKept:' + u7.rawKept,
+    'u7AutoRefs:' + u7.autoRefs,
+    'u7RefJ:' + u7.refJ,
+    'u7RefC:' + u7.refC,
+    'u7RefM:' + u7.refM,
+    'u7AutoReadonly:' + u7.autoReadonly,
+    'u7ListCount:' + u7.listCount,
+    'u7ListCited:' + u7.listCited,
+    'u7ListBadges:' + u7.listBadges,
+    'u7ListYear:' + u7.listYear,
+    'u7Search:' + u7.search,
+    'u7MissingList:' + u7.missingList,
+    'u7MissingLocate:' + u7.missingLocate,
+    'u7CopyKey:' + u7.copyKey,
+    'u7CtxOpen:' + u7.ctxOpen,
+    'u7CopyEntry:' + u7.copyEntry,
+    'u7JsonDlg:' + u7.jsonDlg,
+    'u7Insert:' + u7.insert,
+    'u7InsertNoBlock:' + u7.insertNoBlock,
+    'u7EditRaw:' + u7.editRaw,
+    'u7EditCommit:' + u7.editCommit,
+    'u7Saved:' + u7.saved,
+    'u7Pptx:' + u7.pptx,
+    'u7Zotero:' + u7.zotero,
+    'u7ImpPptx:' + u7.impPptx,
+    'u7ImpOpen:' + u7.impOpen,
+    'u7ImpCancel:' + u7.impCancel,
+    'u7ImpDocx:' + u7.impDocx,
+    'u7ImpDiscard:' + u7.impDiscard,
+    'u7ImpFail:' + u7.impFail,
+    'u7WelcomeDocx:' + u7.welcomeDocx
   ].join(';'));
   document.body.appendChild(r);
 })().catch(function (e) {
@@ -2008,6 +3667,14 @@ try:
         "U1 文件菜单可开且 Esc 关闭": getv('u1MenuHidden0') == 'true' and getv('u1MenuOpen') == 'true' and getv('u1MenuClosedByEsc') == 'true',
         "U1 功能区选项卡切换(插入↔开始)": getv('u1InsertActive') == 'true' and getv('u1StartBack') == 'true',
         "U1 图标栏切换与收起(数据/脚本/收起/属性)": getv('u1PaneData') == 'true' and getv('u1PaneScript') == 'true' and getv('u1PaneCollapsed') == 'true' and getv('u1PaneProps') == 'true',
+        "v0.0.3 #1 新建标签加号紧贴标签区": getv('u1V030TabAddFollows') == 'true',
+        "v0.0.3 #3 ribbon 不横向滚动且组内可换行": getv('u1V030RibbonWrap') == 'true',
+        "v0.0.3 #10 页面结构独立标签(Alt+6)": getv('u1V030StructPane') == 'true',
+        "v0.0.3 #6 右侧历史记录标签(Alt+7/列表渲染)": getv('u1V030HistPane') == 'true' and getv('u1V030HistAlt7') == 'true',
+        "v0.0.3 #6 历史列表点击跳转(撤销一步→重做一步)": getv('u2HistItemCount') != '0' and getv('u2HistBtnExists') == 'true' and getv('u2HistUndoJump') == 'true' and getv('u2HistRedoJump') == 'true',
+        "v0.0.3 #12 母版工具条位于顶部": getv('u1V030MasterBarTop') == 'true',
+        "v0.0.3 #2 脚本编辑器为浮窗(关闭/拖动/遮罩)": getv('u1V030ScriptFloat') == 'true',
+        "v0.0.3 #9 图片粘贴落地函数已就绪": getv('u1V030ImagePaste') == 'true',
         "U1 功能区 data-cmd 委托(规则管理器)": getv('u1RibbonCmd') == 'true',
         "U1 左侧导航分段(大纲↔幻灯片)": getv('u1OutlineTab') == 'true' and getv('u1SlidesTabBack') == 'true',
         "U1 设置对话框开合": getv('u1SettingsHidden0') == 'true' and getv('u1SettingsOpen') == 'true' and getv('u1SettingsClosed') == 'true',
@@ -2051,7 +3718,7 @@ try:
         "U2 Esc 取消就地编辑不改模型": getv('u2EscCancel') == 'yes',
         "U2 缩略图 3 张含块与图表图": getv('u2ThumbCount') == '3' and int(getv('u2ThumbBlocks') or 0) >= 10 and getv('u2ThumbHasChart') == 'true',
         "U2 拖拽重排页面并可撤销": getv('u2SlideOrder') == 's1,s2,s3__s2,s1,s3' and getv('u2SlideDropHint') == 'true' and getv('u2SlideOrderUndo') == 's1,s2,s3',
-        "U2 左栏右键菜单与复制页": getv('u2SlideCtx') == 'true:7' and getv('u2SlideCtxDup') == '4',
+        "U2 左栏右键菜单与复制页": getv('u2SlideCtx') == 'true:12' and getv('u2SlideCtxDup') == '4',
         "U2 大纲点击选中文本块": getv('u2OutlineSel') == 'yes',
         # ---- U2+ 功能区自定义 ----
         "U2+ 设置打开功能区自定义对话框(7 选项卡)": getv('rcOpen') == 'true' and getv('rcTabsBefore') == 'start,insert,data,annot,design,view,help',
@@ -2089,6 +3756,11 @@ try:
         "表格标注: cell 标签命中 3 处(文本标签 分类)": getv('u3CellTag') == 'yes',
         "表格标注: 停用规则跳过求值(高亮消失/标签保留/已停用)": getv('u3RuleDisabled') == 'yes',
         "表格标注: 重新启用规则恢复命中": getv('u3RuleEnabled') == 'yes',
+        "v0.0.3#11 标注应用于切换: 显示匹配字段+目标过滤文字块": getv('v030ApplySwitch') == 'yes',
+        "v0.0.3#11 文字块规则: 通配符 封面* 匹配并套 note 样式": getv('v030TextRule') == 'yes',
+        "v0.0.3#11 正则不匹配: \\d+ 对中文标题不套样式": getv('v030RegexMiss') == 'yes',
+        "v0.0.3#11 图片块规则: alt 匹配施加 rotate+flip 变换": getv('v030ImageRule') == 'yes',
+        "v0.0.3#11 图层排序: 上移按钮改变规则叠加顺序": getv('v030LayerOrder') == 'yes',
         "表格脚本失败: 保留上次快照并提示错误条": getv('u3TableErrKeep') == 'yes',
         "表格脚本恢复: 刷新成功后清除错误条": getv('u3TableErrRecover') == 'yes',
         "导出模型: table 块含列/行/cell 高亮 fill 与标签 tag + 表格标题": getv('u3ExportTable') == 'yes' and getv('u3ExportTitle') == 'yes',
@@ -2096,8 +3768,12 @@ try:
         "数据工作台: 固化快照清空外部路径并保留缓存预览": getv('u3SrcSnapshot') == 'yes',
         "数据工作台: 监听开关切换写回文档": getv('u3SrcWatch') == 'yes',
         "数据工作台: 固化源不再刷新并给出提示": getv('u3SrcSnapshotRefresh') == 'yes',
+        "v0.0.3#8-B2 脚本管理器: 面板标题改为脚本管理器": getv('v030MgrTitle') == 'yes',
+        "v0.0.3#8-B2 产物分区: 列出图/表/文本块并计数": getv('v030Outputs') == 'yes',
+        "v0.0.3#8-B2 产物定位: 点击产物选中并跳转对应块": getv('v030Locate') == 'yes',
+        "v0.0.3#8-B2 脚本列表: 注入脚本后脚本分区即时反映": getv('v030ScriptList') == 'yes',
         # ---- U4：模板中心 / 文档主题 / 空页占位 / 首次引导 ----
-        "U4 欢迎页模板卡片(4 套 + 空白 + A4 禁用)": getv('u4TplCards') == '5/1',
+        "U4 欢迎页模板卡片(4 套 + 空白 16:9 + A4 纵向)": getv('u4TplCards') == '6/0',
         "U4 首次引导显示并可完成关闭": getv('u4ObVisible') == 'true' and getv('u4ObClosed') == 'true',
         "U4 四套模板实例化(冻结数据/预渲染 SVG/标注/导出)": getv('u4TplResults') == (
             'sales-weekly:3p/frozen/svg/4a/3x,'
@@ -2124,6 +3800,105 @@ try:
             and getv('u5BlankOff') == 'true' and getv('u5JumpOpen') == 'true' and getv('u5JumpPage') == '3'
             and getv('u5NotesSize') == '19',
         "U5 演讲者视图双屏创建与状态同步": getv('u5SpeakerOn') == 'true' and getv('u5PresentClosed') == 'true',
+        # ---- U6 ----
+        "U6 命令面板 Ctrl+K 打开且输入框聚焦": getv('u6Open') == 'true' and getv('u6InputFocus') == 'true' and getv('u6HasCats') == 'true',
+        "U6 命令面板索引全部命令与动态条目(页面/块/规则/脚本/模板)": int(getv('u6ItemCount') or 0) >= 25 and int(getv('u6CmdCount') or 0) >= 15
+            and getv('u6Kinds') == 'page,block,rule,script,template',
+        "U6 命令面板拼音首字母匹配(sx→刷新 / bc→保存)": getv('u6Pinyin') == 'true' and getv('u6Pinyin2') == 'true',
+        "U6 命令面板页面条目执行并关闭(第 2 页)": getv('u6PageHit').startswith('第 2 页') and getv('u6PageJump') == 'true' and getv('u6ClosedByExec') == 'true',
+        "U6 命令面板 Tab 切分类 / 块条目选中并同步无障碍信息": getv('u6TabCat') == 'cmd' and getv('u6TabCatBack') == 'all'
+            and int(getv('u6BlockHit') or 0) >= 1 and getv('u6BlockSelect') == 'true'
+            and '：' in getv('u6A11yLabel') and getv('u6A11yRole') == 'group/0' and getv('u6SrStatus').startswith('已选中：'),
+        "U6 命令面板无结果提示 / Esc 关闭": getv('u6EmptyShown') == 'true' and getv('u6EscClosed') == 'true',
+        "U6 F1 快捷键总表(6 组 37 条)可开可关": getv('u6ScOpen') == 'true' and getv('u6ScGroups') == '6'
+            and int(getv('u6ScRows') or 0) >= 30 and getv('u6ScClosed') == 'true',
+        "U6 Ctrl+F1 折叠/展开功能区": getv('u6RibbonCollapsed') == 'true' and getv('u6RibbonRestored') == 'true',
+        "U6 Alt+1…4 切换右侧窗格": getv('u6PaneAnnot') == 'true' and getv('u6PaneProps') == 'true',
+        "U6 专注模式进入隐藏外壳与左右栏 / Esc 退出": getv('u6FocusOn') == 'true' and getv('u6FocusCanvasKept') == 'true' and getv('u6FocusOff') == 'true',
+        "U6 标尺刻度(21/21 条, 主刻度 11/11, 标签 0–100% 每 20%)对齐画布且可关": getv('u6RulerOn') == 'true'
+            and getv('u6RulerTicks') == '21/21' and getv('u6RulerMajor') == '11/11'
+            and getv('u6RulerLabels') == '0%,20%,40%,60%,80%,100%' and getv('u6RulerPos') == 'true'
+            and getv('u6RulerSaved') == 'true' and getv('u6RulerOff') == 'true',
+        "U6 网格开关联动文档 show_grid 与根类": getv('u6GridOn') == 'true' and getv('u6GridOff') == 'true',
+        "U6 Toast 最多 3 条 / role=status / 动作可点 / 可清空": getv('u6ToastCount') == '3' and getv('u6ToastRole') == 'status/status'
+            and getv('u6ToastAction') == 'true' and getv('u6ToastCleared') == 'true',
+        "U6 保存失败横幅(重试/另存为)同 id 不重复可移除": getv('u6SaveBanner') == 'true' and getv('u6BannerSingle') == 'true' and getv('u6BannerRemoved') == 'true',
+        "U6 草稿快照 60s 定时保存(仅脏标签)且受开关控制": int(getv('u6TickSaved') or 0) >= 1 and getv('u6TickSaved') == getv('u6TickCalls')
+            and getv('u6TickDoc') == 'yes' and getv('u6TickOff') == '0',
+        "U6 启动发现恢复草稿 → 横幅(恢复/丢弃) → 恢复为新标签并标脏": getv('u6RecBanner') == 'true' and getv('u6RecRestored') == 'true'
+            and getv('u6RecDirty') == 'true' and getv('u6RecHash') == 'true' and getv('u6RecBannerGone') == 'true',
+        "U6 丢弃草稿调 recover_discard 并消失": getv('u6RecDiscard') == 'true',
+        "U6 保存成功 Toast 并清除草稿快照": getv('u6SaveOk') == 'true' and getv('u6SaveToast') == 'true' and getv('u6SaveDiscard') == 'true',
+        "U6 自绘标题栏开关(成功切类+窗口控制/失败回退提示)": getv('u6TbOn') == 'true' and getv('u6TbInvoke') == 'true'
+            and getv('u6TbWinCalls') == 'win_minimize,win_toggle_maximize,win_close' and getv('u6TbSaved') == 'true' and getv('u6TbFail') == 'true',
+        "U6 大文档缩略图虚拟滚动(上下占位+视口切片+跳页跟随)": (lambda p: len(p) == 3 and p[0] == '2' and 1 <= int(p[1] or 0) < int(p[2] or 0) and int(p[2]) >= 46)(getv('u6Virtual').split('/')),
+        "U6 虚拟滚动跳末页活动缩略图可见且索引正确": (lambda p: len(p) == 2 and p[1] == '45' and 1 <= int(p[0] or 0) < 46)(getv('u6VirtualTail').split('/')),
+        # ---- U7 ----
+        "U7 Alt+5 打开文献窗格：空态/同步按钮禁用/无库时 [@key] 原样显示": getv('u7Opened') == 'true'
+            and getv('u7PaneRefs') == 'true' and getv('u7Empty') == 'true' and getv('u7RawEmpty') == 'true',
+        "U7 选择 BBT CSL JSON 同步：5 条入库/references 结构/来源与 mtime/能力标记/标脏/Toast": getv('u7SyncOk') == 'true'
+            and getv('u7SyncToast') == 'true',
+        "U7 引用编号：[@a; @b]→[1,2]、[@c, p. 12]→[3, p. 12]、缺失红色 [?ghost2024]，原文保留模型": getv('u7Sups') == '[1,2]|[3, p. 12]'
+            and getv('u7MissingText') == '[?ghost2024]' and getv('u7RawKept') == 'true',
+        "U7 refs 块自动模式：按编号列出被引 4 条（J/M/C 格式）+ 只读不可编辑": getv('u7AutoRefs') == '4|true|true'
+            and getv('u7RefJ') == 'true' and getv('u7RefC') == 'true' and getv('u7RefM') == 'true'
+            and getv('u7AutoReadonly') == 'true',
+        "U7 文献列表：5 条/被引次数徽标(J/C/M)/作者-年/搜索过滤": getv('u7ListCount') == '5'
+            and getv('u7ListCited') == '被引 2/on|被引 0/off' and getv('u7ListBadges') == 'J,C,M'
+            and getv('u7ListYear') == 'true' and getv('u7Search') == '1|5',
+        "U7 缺失引用列表与点击定位到块": getv('u7MissingList') == 'true' and getv('u7MissingLocate') == 'true',
+        "U7 复制 [@key] / 右键菜单三项 / 复制 GB/T 7714 条目 / 查看字段 JSON 且 Esc 关闭": getv('u7CopyKey') == 'true'
+            and getv('u7CtxOpen') == 'true' and getv('u7CopyEntry') == 'true' and getv('u7JsonDlg') == 'true',
+        "U7 插入引用写入最近文本块并重新渲染上标；无文本块焦点时复制标记": getv('u7Insert') == 'true'
+            and getv('u7InsertNoBlock') == 'true',
+        "U7 就地编辑显示原始 [@key]，提交后模型存原文、视图重编译": getv('u7EditRaw') == 'true' and getv('u7EditCommit') == 'true',
+        "U7 保存落盘：references(5 条 + schema + source) 与原文一起进入文档对象": getv('u7Saved') == 'true',
+        "U7 导出 PPTX 模型：上标 run baseline=30000 / 缺失红 CF222E / refs 块按编号 5 段": getv('u7Pptx') == 'true',
+        "U7 Zotero 本机 API（实验）：失败错误卡不覆盖旧库，成功合并为 6 条并记来源": getv('u7Zotero') == 'true',
+        "U7 导入 PowerPoint：菜单→对话框→新标签+报告对话框（计数/降级清单/提示/未保存）": getv('u7ImpPptx') == 'true',
+        "U7 导入报告「打开文档」关闭对话框并保留标签": getv('u7ImpOpen') == 'true',
+        "U7 导入 Word 先确认（取消不调后端），确认后报告不含备注项，丢弃移除标签": getv('u7ImpCancel') == 'true'
+            and getv('u7ImpDocx') == 'true' and getv('u7ImpDiscard') == 'true',
+        "U7 导入失败：Toast+状态提示，不新建标签、不弹报告": getv('u7ImpFail') == 'true',
+        "U7 欢迎页导入按后缀分派；Esc 关闭报告对话框并保留标签": getv('u7WelcomeDocx') == 'true',
+        # ---- V5 P0 ----
+        "W1 layouts.json 可选部件与 page_size 读取": getv('p0Opened') == 'true',
+        "W1 占位符继承：渲染取母版 rect，模型 rect 不改": getv('p0Inherit') == 'true',
+        "W3 runs 渲染 span 标记与纯文本镜像": getv('p0RunsDom') == 'true',
+        "W3 选区行内格式写入 runs 且 text 镜像一致": getv('p0Inline') == 'true' and getv('p0RunSaved') == 'true',
+        "W1 切换版式与空占位提示": getv('p0Change') == 'true',
+        "W1 母版视图占位符编辑后所有页继承": getv('p0MasterEnter') == 'true' and getv('p0MasterEdit') == 'true',
+        "W2 形状/组合渲染与旋转手柄": getv('p0Shape') == 'true' and getv('p0RotateHandle') == 'true',
+        "W2 取消组合与重新组合保持子块": getv('p0Ungroup') == 'true' and getv('p0Group') == 'true',
+        "W2 图片裁剪模式与四边裁剪写回": getv('p0CropMode') == 'true' and getv('p0CropSaved') == 'true',
+        "W2/W3 导出模型含形状/组合/裁剪/run 标记": getv('p0Export') == 'true',
+        # ---- V5 W4 ----
+        "W4 主题配色/中英分设字体/渐变背景覆盖与恢复默认": getv('w4Theme') == 'true' and getv('w4Reset') == 'true',
+        "W4 主题覆盖同步导出（主色/标题字体/背景色）": getv('w4Export') == 'true',
+        "W4 样式库应用文本/形状预设、设为默认并套用到新增块": getv('w4Style') == 'true' and getv('w4DefNew') == 'true',
+        "W4 格式刷复制粘贴块级样式且保留文本": getv('w4Painter') == 'true',
+        "W4 Ctrl+F 打开查找、全部页含备注命中并全部替换": getv('w4Find') == 'true',
+        "W4 替换带 runs 的块清除行内格式提示、Esc 关闭": getv('w4FindRich') == 'true',
+        "W4 参考线添加/锁定/删除/清空与标尺厘米单位": getv('w4Guides') == 'true' and getv('w4Ruler') == 'true',
+        "W4 隐藏块不渲染不导出、显示全部恢复": getv('w4Hide') == 'true',
+        # ---- V5 W5 ----
+        "W5 图表类型/次值列/数据标签/参考线写入 options 并随刷新传参": getv('w5Chart') == 'true',
+        "v0.0.3#8-B 内嵌数据表出图: inlineCacheJson 透传且不再拒绝": getv('v030InlineChart') == 'yes',
+        "W5 静态表单元格就地编辑、行列增删与只读保护": getv('w5Table') == 'true',
+        "W5 内嵌数据源创建与表格编辑写回缓存快照": getv('w5Inline') == 'true',
+        # ---- V5 W6 ----
+        "W6 A4 形态：画布逻辑尺寸与打印页尺寸/@page 生效": getv('w6A4') == 'true' and getv('w6Print') == 'true',
+        "W6 隐藏页默认不导出、includeHidden 可导出": getv('w6Export') == 'true',
+        "W6 隐藏页切换、节分组与可见页步进": getv('w6Hidden') == 'true',
+        "W6 幻灯片浏览视图卡片/隐藏徽标/Esc 关闭": getv('w6Browse') == 'true',
+        "W6 演示链接：页跳转与动作按钮（跳过隐藏页）": getv('w6Links') == 'true',
+        # ---- V5 W7 ----
+        "W7 演示切换类、点击动画分步与跳过隐藏页": getv('w6Anim') == 'true' and getv('w6Trans') == 'true',
+        "W7 自动换片与排练计时": getv('w6Auto') == 'true' and getv('w6Reh') == 'true',
+        # ---- V5 W8 ----
+        "W8 非内置脚本首次运行需确认来源：拒绝不执行、同意后同会话免再问、内置模板不提示": getv('w8Script') == 'true',
+        "v0.0.3#8-B3 脚本敏感调用扫描: 确认框提示 requests/open 等风险": getv('v030ScanRisk') == 'yes',
+        "W8 无头 PDF：导出中心直出到文件，失败时回退 window.print": getv('w8Pdf') == 'true',
     }
     print("\n--- 断言 ---")
     for k, v in checks.items():

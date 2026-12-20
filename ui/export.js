@@ -11,22 +11,27 @@ import { renderBlock } from './render/blocks/index.js';
 import { renderAnnotations } from './render/annotation.js';
 import { resolveTextColor } from './render/blocks/text.js';
 import { getTableData, formatCellValue } from './table-model.js';
-import { resolveTheme, hexNoHash, fontStack } from './theme.js';
+import { resolveTheme, hexNoHash, fontFace } from './theme.js';
+import { pageSizeOf, isA4 } from './deck.js';
+import { compileCitations, buildCitationIndex, resolveRefsItems } from './references.js';
+import { hasRuns, normalizeRuns } from './runs.js';
 
 // 与 index.html 中画布文字样式保持一致：h1 76px / h2 56px / body 38px（1920×1080 基准）
-const STYLE_PX = { h1: 76, h2: 56, body: 38, note: 28 };
+const STYLE_PX = { h1: 76, h2: 56, body: 38, note: 28, quote: 34, caption: 26 };
 const C_TEXT = '24292F';
 const C_MUTED = '57606A';
 const C_RULE = 'D0D7DE';
 const C_ERR = 'CF222E';
 let themeCtx = null;
-let themeFonts = { title: '', body: '' };
+let themeFonts = { title: 'sans', body: 'sans' };
+const CJK_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/;
 
 function CT(key, fallback) { return hexNoHash(themeCtx?.palette?.[key], fallback); }
-function fontFor(style) {
-  const stack = (style === 'h1' || style === 'h2') ? themeFonts.title : themeFonts.body;
-  if (!stack) return undefined;
-  return stack.split(',')[0].replace(/["']/g, '').trim();
+/** V5 W4：中英分设字体按 run 文本语言取单值字体名；空文本默认中文字体。 */
+function fontFor(style, text = '') {
+  const kind = (style === 'h1' || style === 'h2') ? themeFonts.title : themeFonts.body;
+  const lang = text && !CJK_RE.test(String(text)) ? 'en' : 'zh';
+  return fontFace(kind, lang);
 }
 
 function pickRect(r) {
@@ -118,29 +123,86 @@ async function rasterizeAsset(doc, asset, cache) {
  *  U5 可选 opts：{pages:number[], includeNotes:boolean, onProgress, shouldCancel}。 */
 export async function buildPptxModel(doc, dataView, opts = {}) {
   themeCtx = resolveTheme(doc);
-  themeFonts = { title: fontStack(themeCtx.title_font), body: fontStack(themeCtx.body_font) };
+  themeFonts = { title: themeCtx.fonts?.title ?? themeCtx.title_font, body: themeCtx.fonts?.body ?? themeCtx.body_font };
   const background = hexNoHash(themeCtx.background, 'FFFFFF');
   const slidesIn = doc?.content?.slides || [];
   const total = slidesIn.length;
-  const pageList = Array.isArray(opts.pages) ? opts.pages : slidesIn.map((_, i) => i);
+  const pageListAll = Array.isArray(opts.pages) ? opts.pages : slidesIn.map((_, i) => i);
+  // V5 W6：隐藏页默认不导出（除非显式 includeHidden）
+  const pageList = opts.includeHidden ? pageListAll : pageListAll.filter((i) => slidesIn[i]?.hidden !== true);
   const includeNotes = opts.includeNotes !== false;
   const rasterCache = new Map();
   const slides = [];
+  const citeIndex = buildCitationIndex(doc);
 
   for (let k = 0; k < pageList.length; k++) {
     if (opts.shouldCancel && opts.shouldCancel()) throw new Error('EXPORT_CANCELLED');
     const pageIndex = pageList[k];
     const slide = slidesIn[pageIndex];
     if (!slide) continue;
-    const ctx = { slideId: slide.id, pageIndex, total, slide, doc, dataView };
+    const ctx = { slideId: slide.id, pageIndex, total, slide, doc, dataView, citeIndex };
     const blocks = [];
     for (const b of slide.blocks || []) {
+      if (b.hidden === true) continue; // V5 W4：隐藏块不进入导出
+      const before = blocks.length;
       await pushBlock(blocks, b, ctx, doc, rasterCache);
+      // W2：几何变换随块带到 PPTX 模型（组块内部子块由 pushBlock 递归处理）
+      for (let i = before; i < blocks.length; i++) {
+        Object.assign(blocks[i], {
+          rotate: b.rotate || 0, flip_h: b.flip_h === true, flip_v: b.flip_v === true,
+          opacity: b.opacity == null ? 1 : b.opacity,
+        });
+      }
     }
     slides.push({ notes: includeNotes ? (slide.notes || '') : '', background, blocks });
     if (opts.onProgress) opts.onProgress({ done: k + 1, count: pageList.length, page: pageIndex + 1 });
   }
   return { title: doc?.manifest?.title || '', theme: themeCtx.id, slides };
+}
+
+/** U7a：文本 → PPTX runs（引用编译为上标 run：baseline="30000"；缺失键用错误红色）。 */
+function citeRuns(text, fontPx, base = {}, citeIndex = null) {
+  const pick = (b, txt) => (b.fontKind && !b.font ? { ...b, font: fontFor(b.fontKind, txt) } : b);
+  const runs = compileCitations(text, citeIndex).map((p) => {
+    if (p.type === 'sup') return run(p.text, fontPx, { ...pick(base, p.text), baseline: '30000' });
+    if (p.type === 'missing') return run(p.text, fontPx, { ...pick(base, p.text), color: C_ERR });
+    return run(p.text, fontPx, pick(base, p.text));
+  }).filter((r) => r.text !== '');
+  return runs.length ? runs : [run('', fontPx, pick(base, ''))];
+}
+
+/** W3：run 标记 → PPTX run 附加属性（块级 base 之上覆盖）。 */
+function markExtras(m = {}, doc = null) {
+  const x = {};
+  if (m.b) x.bold = true;
+  if (m.i) x.italic = true;
+  if (m.u) x.underline = true;
+  if (m.strike) x.strike = true;
+  if (m.color) x.color = hexNoHash(resolveTextColor(m.color, doc));
+  if (m.size) x.fontPx = Number(m.size) || 0;
+  if (m.font) x.font = String(m.font);
+  if (m.sup) x.baseline = '30000';
+  if (m.sub) x.baseline = '-25000';
+  if (m.link) x.link = { ...m.link };
+  return x;
+}
+
+/** W3：把 content.text/runs 编成段落数组；每行一个段落，引用逐 run 编译。 */
+function richParagraphs(content, fontPx, base, ctx, align = 'l', transform = null) {
+  const list = hasRuns(content) ? normalizeRuns(content) : [{ t: String(content?.text ?? '') }];
+  const lines = [[]];
+  for (const r of list) {
+    const chunk = String(r?.t ?? '');
+    const parts = chunk.split(/\r?\n/);
+    const extra = markExtras(r?.m, ctx.doc);
+    const merged = { ...base, ...extra };
+    const size = extra.fontPx || fontPx;
+    parts.forEach((part, i) => {
+      if (i > 0) lines.push([]);
+      if (part) lines[lines.length - 1].push(...citeRuns(transform ? transform(part) : part, size, merged, ctx.citeIndex));
+    });
+  }
+  return lines.map((runs) => para(runs.length ? runs : citeRuns('', fontPx, base, ctx.citeIndex), align));
 }
 
 async function pushBlock(out, b, ctx, doc, rasterCache) {
@@ -179,7 +241,8 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
         kind: 'text',
         rect: { x: rect.x, y: Math.max(0, rect.y - 0.065), w: rect.w, h: Math.max(0.02, Math.min(0.06, rect.y)) },
         anchor: 'b',
-        paragraphs: [para([run(table.title || c.title, 30, { bold: true, color: CT('text', C_TEXT), font: fontFor('h2') })], 'l')],
+        paragraphs: richParagraphs({ text: table.title || c.title }, 30,
+        { bold: true, color: CT('text', C_TEXT), fontKind: 'h2' }, ctx, 'l'),
       });
     }
     out.push({
@@ -189,7 +252,7 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
         text: formatCellValue(row[col.key], col.type),
         num: col.type === 'number',
         color: CT('text', C_TEXT),
-        font: fontFor('body'),
+        font: fontFor('body', formatCellValue(row[col.key], col.type)),
         fill: marks.hl[`${ri}:${col.key}`] || '',
         tag: marks.tags[`${ri}:${col.key}`] || '',
       }))),
@@ -205,12 +268,14 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
     const fontPx = STYLE_PX[c.style] || STYLE_PX.body;
     const alignCode = c.align === 'center' ? 'c' : c.align === 'right' ? 'r' : 'l';
     const hex = hexNoHash(resolveTextColor(c.color, doc));
-    const base = { bold: c.bold === true || c.style === 'h1' || c.style === 'h2', font: fontFor(c.style) };
+    const base = { bold: c.bold === true || c.style === 'h1' || c.style === 'h2', fontKind: c.style || 'body' };
+    if (c.italic === true) base.italic = true;
+    if (c.underline === true) base.underline = true;
+    if (c.strike === true) base.strike = true;
     if (hex) base.color = hex;
     else if (c.style === 'h1') base.color = CT('primary', C_TEXT);
-    else if (c.style === 'note') base.color = CT('muted', C_MUTED);
-    const paragraphs = String(c.text ?? '').split(/\r?\n/).map((line) =>
-      para([run(line, fontPx, base)], alignCode));
+    else if (c.style === 'note' || c.style === 'quote' || c.style === 'caption') base.color = CT('muted', C_MUTED);
+    const paragraphs = richParagraphs(c, fontPx, base, ctx, alignCode);
     out.push({ kind: 'text', rect, anchor: 'ctr', paragraphs });
     return;
   }
@@ -224,7 +289,7 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
     const mainW = showPage ? rect.w * 0.72 : rect.w;
     out.push({
       kind: 'text', rect: { ...rect, w: mainW }, anchor: 'ctr',
-      paragraphs: [para([run(compileTemplate(c.text, ctx), 24, { color: cMuted, font: fontFor('body') })], 'l')],
+      paragraphs: richParagraphs(c, 24, { color: cMuted, fontKind: 'body' }, ctx, 'l', (t) => compileTemplate(t, ctx)),
     });
     if (showPage) {
       out.push({
@@ -241,7 +306,7 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
   if (b.type === 'footer') {
     out.push({
       kind: 'text', rect, anchor: 'ctr',
-      paragraphs: [para([run(compileTemplate(c.text, ctx), 22, { color: cMuted })], 'ctr')],
+      paragraphs: richParagraphs(c, 22, { color: cMuted }, ctx, 'ctr', (t) => compileTemplate(t, ctx)),
     });
     out.push({ kind: 'rect', rect: { x: rect.x, y: rect.y, w: rect.w, h: 0.0035 }, fill: cRule });
     return;
@@ -252,18 +317,48 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
     const n = captionOrdinal(ctx.slide, b);
     const runs = [];
     if (prefix && n > 0) runs.push(run(`${prefix} ${n}  `, 26, { bold: true, color: cPrimary }));
-    runs.push(run(compileTemplate(c.text, ctx), 26, { color: cMuted }));
+    runs.push(...richParagraphs(c, 26, { color: cMuted }, ctx, 'ctr', (t) => compileTemplate(t, ctx))
+      .reduce((acc, p) => acc.concat(p.runs), []));
     out.push({ kind: 'text', rect, anchor: 'ctr', paragraphs: [para(runs, 'ctr')] });
     return;
   }
 
   if (b.type === 'refs') {
     const paragraphs = [para([run(c.title || '参考文献', 26, { bold: true, color: cMuted })], 'l')];
-    (Array.isArray(c.items) ? c.items : []).forEach((item, i) => {
-      paragraphs.push(para([run(`[${i + 1}] ${item}`, 21, { color: cText })], 'l', { lineSpacingPct: 150, spaceBeforePt: 3 }));
+    const entries = resolveRefsItems(b, doc, ctx.citeIndex);
+    entries.forEach((entry, i) => {
+      const n = entry.num || i + 1;
+      paragraphs.push(para([run(`[${n}] ${entry.text}`, 21, { color: cText })], 'l', { lineSpacingPct: 150, spaceBeforePt: 3 }));
     });
     out.push({ kind: 'text', rect, anchor: 't', paragraphs });
     out.push({ kind: 'rect', rect: { x: rect.x, y: rect.y, w: rect.w, h: 0.0035 }, fill: cRule });
+    return;
+  }
+
+  if (b.type === 'shape') {
+    const textContent = typeof c.text === 'string' ? { text: c.text } : (c.text || null);
+    const base = { color: CT('text', C_TEXT), fontKind: 'body' };
+    out.push({
+      kind: 'shape', rect, shape: c.shape || 'rect', fill: c.fill || '#E5E7EB',
+      stroke: c.stroke || {}, radius: c.radius || 12,
+      paragraphs: textContent ? richParagraphs(textContent, 30, base, ctx, 'ctr') : [],
+    });
+    return;
+  }
+
+  if (b.type === 'group') {
+    const children = [];
+    for (const child of c.children || []) {
+      const before = children.length;
+      await pushBlock(children, child, ctx, doc, rasterCache);
+      for (let i = before; i < children.length; i++) {
+        Object.assign(children[i], {
+          rotate: child.rotate || 0, flip_h: child.flip_h === true, flip_v: child.flip_v === true,
+          opacity: child.opacity == null ? 1 : child.opacity,
+        });
+      }
+    }
+    out.push({ kind: 'group', rect, children });
     return;
   }
 
@@ -271,7 +366,8 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
     const asset = c.asset || c.src || '';
     const img = await rasterizeAsset(doc, asset, rasterCache);
     if (img) {
-      out.push({ kind: 'image', rect, data: img.data, ext: img.ext, alt: c.alt || asset || b.type });
+      out.push({ kind: 'image', rect, data: img.data, ext: img.ext, alt: c.alt || asset || b.type,
+        crop: c.crop || null });
     } else {
       out.push({
         kind: 'text', rect, anchor: 'ctr',
@@ -307,25 +403,56 @@ export function buildPrintRoot(doc, dataView, opts = {}) {
   root.replaceChildren();
   const slides = doc?.content?.slides || [];
   const total = slides.length;
-  const pageList = Array.isArray(opts.pages) ? opts.pages : slides.map((_, i) => i);
+  const citeIndex = buildCitationIndex(doc);
+  const pageListAll = Array.isArray(opts.pages) ? opts.pages : slides.map((_, i) => i);
+  const pageList = opts.includeHidden ? pageListAll : pageListAll.filter((i) => slides[i]?.hidden !== true);
+  // V5 W6：A4 形态（纵向 210×297mm / 横向 297×210mm）与动态 @page
+  const ps = pageSizeOf(doc);
+  const a4 = isA4(doc);
+  const landscape = ps.width_px > ps.height_px;
+  const pageCssW = a4 ? (landscape ? '297mm' : '210mm') : '13.333in';
+  const pageCssH = a4 ? (landscape ? '210mm' : '297mm') : '7.5in';
+  const pxW = a4 ? (landscape ? 1123 : 794) : 1280;
+  const pxH = a4 ? (landscape ? 794 : 1123) : 720;
+  const pageScale = a4 ? prefixPageScale(pxW, pxH, ps) : 0.6666667;
+  let pageStyle = document.getElementById('hb-page-style');
+  if (!pageStyle) {
+    pageStyle = document.createElement('style');
+    pageStyle.id = 'hb-page-style';
+    document.head.appendChild(pageStyle);
+  }
+  pageStyle.textContent = `@page { size: ${pageCssW} ${pageCssH}; margin: 0; }`;
+  let done = 0;
   pageList.forEach((pageIndex, k) => {
     const slide = slides[pageIndex];
     if (!slide) return;
+    done++;
     const page = document.createElement('div');
     page.className = 'print-page';
+    if (a4) { page.style.width = pageCssW; page.style.height = pageCssH; }
     const stage = document.createElement('div');
     stage.className = 'print-stage';
+    if (a4) {
+      stage.style.width = `${ps.width_px}px`;
+      stage.style.height = `${ps.height_px}px`;
+      stage.style.transform = `scale(${pageScale})`;
+    }
     const slideEl = document.createElement('div');
     slideEl.className = 'hb-slide';
-    const ctx = { slideId: slide.id, pageIndex, total, slide, doc };
+    if (a4) { slideEl.style.width = `${ps.width_px}px`; slideEl.style.height = `${ps.height_px}px`; }
+    const ctx = { slideId: slide.id, pageIndex, total, slide, doc, citeIndex };
     for (const b of slide.blocks || []) renderBlock(slideEl, b, ctx);
     try { renderAnnotations(slideEl, doc, dataView); } catch (_) { /* 标注失败不阻塞导出 */ }
     stage.appendChild(slideEl);
     page.appendChild(stage);
     root.appendChild(page);
-    if (opts.onProgress) opts.onProgress({ done: k + 1, count: pageList.length, page: pageIndex + 1 });
+    if (opts.onProgress) opts.onProgress({ done, count: pageList.length, page: pageIndex + 1 });
   });
   return root.querySelectorAll('.print-page').length;
+}
+
+function prefixPageScale(pxW, pxH, ps) {
+  return Math.min(pxW / ps.width_px, pxH / ps.height_px);
 }
 
 /** 导出 PDF：构造打印视图 → 等图片解码 → 调起打印（另存为 PDF）。 */
@@ -338,4 +465,23 @@ export async function exportPdf(doc, dataView, opts = {}) {
   if (opts.beforePrint && opts.beforePrint() === false) return 0;
   window.print();
   return pages;
+}
+
+/**
+ * W8：无头 PDF 直出。构造打印视图后调用 Rust `export_pdf_headless`（WebView2 PrintToPdf），
+ * 按 @media print 只输出 #print-root；失败返回 `{ ok:false, error }` 由调用方回退 `exportPdf()`。
+ */
+export async function exportPdfHeadless(doc, dataView, path, opts = {}) {
+  const pages = buildPrintRoot(doc, dataView, opts);
+  const imgs = Array.from(document.querySelectorAll('#print-root img'));
+  await Promise.all(imgs.map((im) => (im.decode ? im.decode().catch(() => {}) : Promise.resolve())));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  if (opts.beforePrint && opts.beforePrint() === false) return { ok: false, error: 'EXPORT_CANCELLED', cancelled: true };
+  try {
+    const r = await invoke('export_pdf_headless', { path });
+    if (!r?.ok) return { ok: false, error: r?.error || '无头 PDF 未生成' };
+    return { ...r, ok: true, pages: r.pages ?? pages, path: r.path || path };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e) };
+  }
 }

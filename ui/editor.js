@@ -11,6 +11,8 @@
 import { applyRect } from './render/blocks/text.js';
 import { commitEdit } from './render/blocks/index.js';
 import { BASE_W, BASE_H } from './render/canvas.js';
+import { hasRuns, normalizeRuns, runsToContent, applyMarkRange, clearMarksRange, renderRunsInto, selectionOffsets, restoreSelection } from './runs.js';
+import { applyBlockTransform, transformGroupChildren, snapAngle, angleBetween } from './render/blocks/geometry.js';
 
 const HANDLE_DIRS = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 const MIN_SIZE = 0.02;
@@ -24,6 +26,7 @@ export function createEditor(canvas, hooks = {}) {
   const onCancelChange = hooks.onCancelChange || (() => {});
   const onDblClickBlock = hooks.onDblClickBlock || (() => {});
   const isSnapEnabled = hooks.isSnapEnabled || (() => true);
+  const extraBlocks = hooks.extraBlocks || (() => []);
 
   const slide = canvas.slide;
   let canvasDoc = null;
@@ -39,7 +42,7 @@ export function createEditor(canvas, hooks = {}) {
 
   function currentBlocks() {
     const s = canvas.currentSlide();
-    return s ? s.blocks : [];
+    return s ? [...(s.blocks || []), ...extraBlocks()] : [];
   }
 
   function findBlock(id) {
@@ -93,6 +96,11 @@ export function createEditor(canvas, hooks = {}) {
           h.title = '拖动缩放';
           pel.appendChild(h);
         }
+        const rot = document.createElement('span');
+        rot.className = 'hb-rotate';
+        rot.title = '拖动旋转（15° 吸附，Shift 自由）';
+        rot.textContent = '↻';
+        pel.appendChild(rot);
       }
     }
     if (selectedIds.length > 1) {
@@ -178,10 +186,16 @@ export function createEditor(canvas, hooks = {}) {
     const xs = [0, 0.5, 1];
     const ys = [0, 0.5, 1];
     for (const b of currentBlocks()) {
-      if (excludeIds.has(b.id)) continue;
+      if (excludeIds.has(b.id) || b.hidden === true) continue;
       const r = b.rect;
       xs.push(r.x, r.x + r.w, r.x + r.w / 2);
       ys.push(r.y, r.y + r.h, r.y + r.h / 2);
+    }
+    // V5 W4：文档参考线 + 对齐网格线作为额外吸附目标
+    const extra = hooks.extraSnapTargets?.();
+    if (extra) {
+      if (Array.isArray(extra.xs)) xs.push(...extra.xs);
+      if (Array.isArray(extra.ys)) ys.push(...extra.ys);
     }
     return { xs, ys };
   }
@@ -245,7 +259,30 @@ export function createEditor(canvas, hooks = {}) {
     if (e.button !== 0) return;
     if (marquee) { marquee = null; removeMarqueeEl(); }
     const handle = e.target.closest('.hb-resize');
+    const rotateHandle = e.target.closest('.hb-rotate');
     const el = e.target.closest('.hb-block');
+
+    // 0) 旋转手柄（中心为轴，15° 吸附；Shift 自由）
+    if (rotateHandle && el) {
+      const id = el.dataset.blockId;
+      const block = findBlock(id);
+      if (!block || block.locked) return;
+      const r = canvas.stage.getBoundingClientRect();
+      const cx = r.left + (block.rect.x + block.rect.w / 2) * r.width;
+      const cy = r.top + (block.rect.y + block.rect.h / 2) * r.height;
+      if (!selectedIds.includes(id)) { selectedIds = [id]; primaryId = id; }
+      syncSelectionDom(); notifySelect();
+      onBeginChange();
+      drag = {
+        mode: 'rotate', id, el, cx, cy,
+        startAngle: angleBetween(cx, cy, e.clientX, e.clientY),
+        rotate0: Number(block.rotate) || 0, moved: false,
+      };
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
 
     // 1) 缩放手柄（只挂在主选中块上）
     if (handle && el) {
@@ -401,10 +438,23 @@ export function createEditor(canvas, hooks = {}) {
     const d = canvas.pxToNorm(dxPx, dyPx);
     const snapOn = isSnapEnabled() && !e.altKey;
 
+    if (drag.mode === 'rotate') {
+      const block = findBlock(drag.id);
+      if (!block) return;
+      const a = angleBetween(drag.cx, drag.cy, e.clientX, e.clientY);
+      block.rotate = snapAngle(drag.rotate0 + a - drag.startAngle, !e.shiftKey);
+      const el = blockEl(drag.id);
+      if (el) applyBlockTransform(el, block);
+      drag.moved = true;
+      onDirty('rotate');
+      return;
+    }
+
     if (drag.mode === 'resize') {
       const block = findBlock(drag.id);
       if (!block) return;
       const res = resizeRect(drag.rect0, drag.dir, d.dx, d.dy, e.shiftKey, snapOn);
+      if (block.type === 'group') transformGroupChildren(block, drag.rect0, res.rect);
       block.rect = res.rect;
       const el = blockEl(drag.id);
       if (el) applyRect(el, block.rect);
@@ -428,7 +478,9 @@ export function createEditor(canvas, hooks = {}) {
       const r0 = drag.rects0[sid];
       const block = findBlock(sid);
       if (!block) continue;
-      block.rect = { ...r0, x: r0.x + ddx, y: r0.y + ddy };
+      const next = { ...r0, x: r0.x + ddx, y: r0.y + ddy };
+      if (block.type === 'group') transformGroupChildren(block, r0, next);
+      block.rect = next;
       const el = blockEl(sid);
       if (el) applyRect(el, block.rect);
     }
@@ -495,6 +547,7 @@ export function createEditor(canvas, hooks = {}) {
     if (!el || !block || block.locked) return false;
     const inner = el.querySelector('.hb-text-inner');
     if (!inner || inner.isContentEditable) return false;
+    if (inner.dataset.readonly === '1') return false; // U7a：自动生成的参考文献块只读
 
     selectedIds = [id];
     primaryId = id;
@@ -505,7 +558,11 @@ export function createEditor(canvas, hooks = {}) {
 
     const multiline = block.type === 'refs';
     const origHTML = inner.innerHTML;
-    if (inner.dataset.raw !== undefined) inner.textContent = inner.dataset.raw;
+    if (hasRuns(block.content)) {
+      renderRunsInto(inner, normalizeRuns(block.content), canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
+    } else if (inner.dataset.raw !== undefined) {
+      inner.textContent = inner.dataset.raw;
+    }
 
     inner.contentEditable = multiline ? 'plaintext-only' : 'true';
     inner.spellcheck = false;
@@ -528,6 +585,16 @@ export function createEditor(canvas, hooks = {}) {
     const onKey = (ev) => {
       // IME 组合期间（含 keyCode 229）：Enter / Esc 不提交或取消
       if (composing || ev.isComposing || ev.keyCode === 229) return;
+      // W3：编辑态行内格式（不打断 IME；组合期上面已放行）
+      if (ev.ctrlKey || ev.metaKey) {
+        const mk = { b: 'b', i: 'i', u: 'u' }[ev.key.toLowerCase()];
+        if (mk && !ev.altKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          applyInlineMark({ [mk]: true });
+          return;
+        }
+      }
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -593,6 +660,25 @@ export function createEditor(canvas, hooks = {}) {
 
   function editBlock(id) { return startEditing(id); }
 
+  /** W3：对当前编辑态选区应用行内标记；一次格式操作并入当前编辑历史。 */
+  function applyInlineMark(mark, clear = false) {
+    if (!editingId) return false;
+    const el = blockEl(editingId);
+    const inner = el?.querySelector('.hb-text-inner');
+    const block = findBlock(editingId);
+    if (!inner || !inner.isContentEditable || !block) return false;
+    const sel = selectionOffsets(inner);
+    if (!sel) return false;
+    const base = normalizeRuns(block.content);
+    const runs = clear ? clearMarksRange(base, sel.start, sel.end)
+      : applyMarkRange(base, sel.start, sel.end, mark);
+    block.content = runsToContent(block.content, runs);
+    renderRunsInto(inner, normalizeRuns(block.content), canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
+    restoreSelection(inner, sel.start, sel.end);
+    onDirty('format');
+    return true;
+  }
+
   // ---------- 删除 / 微调 ----------
   function deleteSelected() {
     if (!selectedIds.length) return false;
@@ -604,6 +690,15 @@ export function createEditor(canvas, hooks = {}) {
     }));
     if (!removable.size) return false;
     onBeginChange();
+    const pageIds = new Set((s.blocks || []).map((b) => b.id));
+    const childIds = new Set([...removable].filter((id) => !pageIds.has(id)));
+    if (childIds.size) {
+      for (const g of s.blocks || []) {
+        if (g.type === 'group' && Array.isArray(g.content?.children)) {
+          g.content.children = g.content.children.filter((c) => !childIds.has(c.id));
+        }
+      }
+    }
     s.blocks = s.blocks.filter((b) => !removable.has(b.id));
     selectedIds = [];
     primaryId = null;
@@ -642,6 +737,7 @@ export function createEditor(canvas, hooks = {}) {
     hasSelection,
     editSelected,
     editBlock,
+    applyInlineMark,
     startEditing,
     deleteSelected,
     nudgeSelected,

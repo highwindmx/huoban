@@ -7,6 +7,7 @@ import { invoke } from './ipc.js';
 
 export const FILTER_HB = { name: '活板文档', extensions: ['hb'] };
 export const FILTER_CSV = { name: '数据表', extensions: ['csv', 'tsv'] };
+export const FILTER_DATA = { name: '数据表（CSV / JSON / XLSX）', extensions: ['csv', 'tsv', 'json', 'xlsx'] };
 export const FILTER_PPTX = { name: 'PowerPoint 演示文稿', extensions: ['pptx'] };
 
 function normalize(res) {

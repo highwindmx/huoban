@@ -4,18 +4,29 @@ import { renderBlock } from './render/blocks/index.js';
 import { renderAnnotations } from './render/annotation.js';
 import { createEditor } from './editor.js';
 import { createPresenter } from './present.js';
+import { pageSizeOf, isA4, visibleIndexes, sectionsOf, setSlideHidden, setSlideSection, setSlideTransition, setBlockAnimations, nextVisible, PAGE_SIZES } from './deck.js';
 import { createScriptPanel } from './script-editor.js';
-import { exportPptx, exportPdf, defaultExportPath } from './export.js';
-import { pickOpen, pickSave, pickFolder, FILTER_HB, FILTER_CSV, FILTER_PPTX } from './dialogs.js';
+import { exportPptx, exportPdf, defaultExportPath, buildPptxModel } from './export.js';
+import { pickOpen, pickSave, pickFolder, FILTER_HB, FILTER_DATA, FILTER_PPTX } from './dialogs.js';
 import { createExportCenter } from './export-center.js';
-import { loadState, patchState, addRecent } from './store.js';
+import { loadState, patchState, addRecent, getState } from './store.js';
+import { toast, showBanner, removeBanner } from './feedback.js';
+import { createRulers } from './ruler.js';
+import { initCommandPalette } from './command-palette.js';
+import { createRefsPane } from './refs-pane.js';
+import { buildCitationIndex, compilePlain, resolveRefsItems } from './references.js';
 import { createHistory } from './history.js';
 import { alignRects, distributeRects, equalizeRects, unionRect } from './arrange.js';
 import { TEXT_COLORS, resolveTextColor } from './render/blocks/text.js';
 import { colKey, readDataView, getTableData, formatCellValue } from './table-model.js';
 import { ensureTemplates, uniqueScriptName } from './templates.js';
 import { TEMPLATES, instantiateTemplate, templateById } from './templates-hb.js';
-import { THEMES, resolveTheme, applyDocTheme, setDocTheme, setDocBackground, themeById } from './theme.js';
+import { THEMES, BACKGROUND_PRESETS, FONT_LABELS, resolveTheme, applyDocTheme, setDocTheme, setDocBackground, setThemePalette, setThemeFonts, resetDocTheme, themeById } from './theme.js';
+import { modelOf, ensureModel, layoutOf, masterOf, effectiveBlock, applyLayoutToSlide, emptyPlaceholders, blockFromPlaceholder } from './layouts.js';
+import { groupFromBlocks, ungroupChildren, cropStyle, normToUnit, unitToNorm } from './render/blocks/geometry.js';
+import { STYLE_PRESETS, presetById, defaultStyleFor, setDefaultStyle, applyPresetToBlock, snapshotStyle, applyStyleSnapshot } from './styles.js';
+import { initFindReplace } from './find-replace.js';
+import { initGuides } from './guides.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -24,6 +35,39 @@ let currentDataView = null;  // 当前数据视图（来自 data_refresh 或包�
 let dirty = false;
 let noteTimer = null;
 let refreshing = false;      // 数据管线进行中（防重入）
+let chartRefreshCtx = null;  // V5 W5：单次图表刷新携带的 options / valueColumns
+
+// V5 W8：包内脚本安全提示（内置模板命名的脚本视为可信；其它来源首次运行前确认）
+const BUILTIN_SCRIPT_RE = /^scripts\/(bar|line|scatter|waterfall|table_summary|table_pivot|table_derived|table_blank)(_\d+)?\.py$/;
+const scriptConsent = new Set();
+// v0.0.3 #8-B3：脚本源码敏感调用扫描（仅提示，非沙箱——子进程以本机权限执行无法真正拦截）
+const SCRIPT_SENSITIVE_RE = /(\bimport\s+(requests|urllib|socket|subprocess|os)\b|\bfrom\s+(requests|urllib|socket|subprocess)\b|\b(subprocess\.(run|Popen|call)|os\.system|eval\s*\(|exec\s*\(|open\s*\(\s*['"][A-Za-z]:[\\/])|\b__import__\s*\()/g;
+function scanScriptRisks(scriptRel) {
+  const bytes = currentDoc?.extras?.[String(scriptRel || '')];
+  if (!bytes) return [];
+  let text = '';
+  try { text = new TextDecoder('utf-8').decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)); } catch (_) { return []; }
+  const found = new Set();
+  SCRIPT_SENSITIVE_RE.lastIndex = 0;
+  let m;
+  while ((m = SCRIPT_SENSITIVE_RE.exec(text)) !== null) { found.add(m[1].slice(0, 24)); if (found.size >= 6) break; }
+  return Array.from(found);
+}
+function confirmScriptRun(scriptRel) {
+  const key = String(scriptRel || '').trim();
+  if (!key || BUILTIN_SCRIPT_RE.test(key) || scriptConsent.has(key)) return true;
+  let src = '';
+  for (const s of currentDoc?.sources?.sources || []) if (s && s.script === key) src = s.name || s.id || '';
+  const risks = scanScriptRisks(key);
+  const msg = `即将运行包内脚本「${key}」（文档「${currentDoc?.manifest?.title || '未命名'}」${src ? `，来源：${src}` : ''}）。`
+    + '脚本以本机 Python 执行，可能读写本机文件；请确认来源可信，否则点「取消」。'
+    + (risks.length ? `\n\n静态扫描发现敏感调用：${risks.join('、')}（仅提示，无法拦截；请人工核对脚本内容）。` : '');
+  let ok = false;
+  try { ok = typeof window.confirm === 'function' ? window.confirm(msg) : false; } catch (_) { ok = false; }
+  if (ok) scriptConsent.add(key);
+  else setStatus(`已取消运行包内脚本 ${key}（来源未确认）`, 'muted');
+  return ok;
+}
 let watchPath = null;        // 当前监听中的 CSV 路径
 let watchSpec = null;        // 当前监听的 (sourceId|path) 标识，用于判断是否需要重挂
 let pendingAuto = false;     // 管线忙时又收到监听事件 → 完成后补一次
@@ -41,7 +85,7 @@ function makeHistory() {
     limit: 100,
     onChange: () => {
       const at = activeTab();
-      if (at && at.history === h) updateUndoButtons();
+      if (at && at.history === h) { updateUndoButtons(); renderHistory(); }
     },
   });
   return h;
@@ -73,6 +117,62 @@ function setDirty(v) {
     const tabEl = activeTabId ? document.querySelector(`.doc-tab[data-tab-id="${activeTabId}"]`) : null;
     if (tabEl) tabEl.classList.toggle('dirty', v);
   }
+}
+// ---- U6：无障碍（块 aria-label / 屏幕阅读器状态朗读） ----
+const A11Y_BLOCK_TYPES = {
+  text: '文本', image: '图片', chart: '图表', table: '表格',
+  header: '页眉', footer: '页脚', caption: '图题', refs: '参考文献',
+  shape: '形状', group: '组合',
+};
+let lastSrText = '';
+function blockA11yLabel(b) {
+  if (!b) return '块';
+  const kind = A11Y_BLOCK_TYPES[b.type] || b.type || '块';
+  const c = b.content || {};
+  let summary = '';
+  if (b.type === 'text') summary = String(c.text || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  else if (b.type === 'image') summary = String(c.alt || c.asset || '').split('/').pop();
+  else if (b.type === 'chart') summary = String(c.title || c.asset || c.chart_type || '').replace(/^assets\//, '');
+  else if (b.type === 'table') summary = String(c.title || c.source_id || '');
+  else summary = String(c.text || c.title || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  return summary ? `${kind}：${summary}` : kind;
+}
+function decorateBlocksA11y() {
+  if (!canvas?.slide) return;
+  const blocks = canvas.currentSlide()?.blocks || [];
+  const byId = new Map(blocks.map((b) => [b.id, b]));
+  canvas.slide.querySelectorAll('.hb-block[data-block-id]').forEach((el) => {
+    const b = byId.get(el.dataset.blockId);
+    if (!b) return;
+    el.setAttribute('role', 'group');
+    el.setAttribute('aria-roledescription', '幻灯片块');
+    el.setAttribute('aria-label', blockA11yLabel(b));
+    if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '0');
+  });
+}
+function setSrStatus(text) {
+  const t = String(text || '');
+  if (!t || t === lastSrText) return;
+  lastSrText = t;
+  const el = $('sr-status');
+  if (el) el.textContent = t;
+}
+function updateSrStatus() {
+  if (!currentDoc) return;
+  const total = currentDoc.content?.slides?.length || 0;
+  const page = (canvas?.getPageIndex?.() ?? 0) + 1;
+  const blocks = canvas?.currentSlide?.()?.blocks || [];
+  const ids = editor?.getSelectedIds?.() || [];
+  let msg;
+  if (ids.length === 1) {
+    const b = blocks.find((x) => x.id === ids[0]);
+    msg = `已选中：${b ? blockA11yLabel(b) : ids[0]}（第 ${page}/${total} 页）`;
+  } else if (ids.length > 1) {
+    msg = `已选中 ${ids.length} 个块（第 ${page}/${total} 页）`;
+  } else {
+    msg = `未选中块 · 第 ${page}/${total} 页`;
+  }
+  setSrStatus(msg);
 }
 function esc(s) {
   return String(s ?? '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]));
@@ -124,6 +224,160 @@ function tabTitle(t) {
   if (!t) return '';
   return t.doc?.manifest?.title || t.title || (t.path ? baseNameOf(t.path) : '未命名');
 }
+function pageSizeForCanvas(canvasType) {
+  if (canvasType === 'print-a4' || canvasType === 'a4-portrait') return { id: 'a4-portrait', width_px: 1240, height_px: 1754 };
+  if (canvasType === 'a4-landscape') return { id: 'a4-landscape', width_px: 1754, height_px: 1240 };
+  return { id: 'slide-16x9', width_px: 1920, height_px: 1080 };
+}
+
+// ---- V5 W6：隐藏页 / 节 / 切换 / 浏览视图 / 多窗口入口 ----
+function toggleSlideHidden(idx) {
+  if (!currentDoc) return false;
+  const s = currentDoc.content.slides[idx];
+  if (!s) return false;
+  const next = s.hidden !== true;
+  withHistory(next ? '隐藏本页' : '取消隐藏本页', () => {
+    setSlideHidden(currentDoc, idx, next);
+    canvas.render();
+    renderSlides();
+    renderOutline();
+    setDirty(true);
+  });
+  setStatus(next ? `第 ${idx + 1} 页已隐藏（演示/导出跳过）` : `第 ${idx + 1} 页已取消隐藏`, 'ok');
+  return true;
+}
+
+function setSlideSectionName(idx, name) {
+  if (!currentDoc || !currentDoc.content.slides[idx]) return false;
+  withHistory('设置节', () => {
+    setSlideSection(currentDoc, idx, name);
+    canvas.render();
+    renderSlides();
+    renderOutline();
+    setDirty(true);
+  });
+  const v = String(name ?? '').trim();
+  setStatus(v ? `第 ${idx + 1} 页归入节「${v}」` : `第 ${idx + 1} 页已取消分节`, 'ok');
+  return true;
+}
+
+function promptSlideSection(idx) {
+  if (!currentDoc || !currentDoc.content.slides[idx]) return;
+  const cur = currentDoc.content.slides[idx].section || '';
+  let name = null;
+  try { name = typeof window.prompt === 'function' ? window.prompt('节名称（留空取消分节）', cur) : null; } catch (_) { name = null; }
+  if (name === null) { setStatus('当前环境不支持输入对话框：可用 API setSlideSectionName', 'muted'); return; }
+  setSlideSectionName(idx, name);
+}
+
+function setSlideTransitionProps(idx, patch) {
+  if (!currentDoc || !currentDoc.content.slides[idx]) return false;
+  withHistory('设置切换', () => {
+    setSlideTransition(currentDoc, idx, patch);
+    setDirty(true);
+  });
+  const tr = currentDoc.content.slides[idx].transition || {};
+  setStatus(tr.type ? `第 ${idx + 1} 页切换：${tr.type}` : `第 ${idx + 1} 页已取消切换`, 'ok');
+  return true;
+}
+
+function cycleSlideTransition(idx) {
+  const order = ['none', 'fade', 'push', 'wipe'];
+  const cur = currentDoc?.content?.slides?.[idx]?.transition?.type || 'none';
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  return setSlideTransitionProps(idx, { type: next });
+}
+
+let browseEl = null;
+function buildBrowseDom() {
+  if (browseEl) return browseEl;
+  const el = document.createElement('div');
+  el.className = 'browse-overlay';
+  el.id = 'browse-view';
+  el.hidden = true;
+  el.innerHTML = `<div class="browse-head"><strong>幻灯片浏览视图</strong>
+      <span class="browse-hint">点击卡片打开 · 隐藏页不参与演示/导出</span>
+      <button type="button" id="browse-close">关闭（Esc）</button></div>
+    <div class="browse-grid" id="browse-grid"></div>`;
+  document.body.appendChild(el);
+  el.querySelector('#browse-close').addEventListener('click', closeBrowseView);
+  el.querySelector('#browse-grid').addEventListener('click', (e) => {
+    const card = e.target.closest('.browse-card');
+    if (!card || !currentDoc) return;
+    const idx = Number(card.dataset.bidx);
+    const btn = e.target.closest('[data-bact]');
+    if (btn) {
+      e.stopPropagation();
+      const act = btn.dataset.bact;
+      if (act === 'goto') { canvas.goto(idx); closeBrowseView(); return; }
+      if (act === 'up') withHistory('上移页', () => { reorderSlide(idx, idx - 1); setDirty(true); renderSlides(); renderBrowseView(); });
+      else if (act === 'down') withHistory('下移页', () => { reorderSlide(idx, idx + 1); setDirty(true); renderSlides(); renderBrowseView(); });
+      else if (act === 'hide') { toggleSlideHidden(idx); renderBrowseView(); }
+      else if (act === 'del' && withHistory('删除页', () => { canvas.deleteSlide(idx); setDirty(true); renderSlides(); updatePageChrome(); syncNotes(); renderTree(); renderOutline(); })) renderBrowseView();
+      return;
+    }
+    canvas.goto(idx);
+    closeBrowseView();
+  });
+  browseEl = el;
+  return el;
+}
+
+function renderBrowseView() {
+  const el = buildBrowseDom();
+  const grid = el.querySelector('#browse-grid');
+  if (!currentDoc) { grid.innerHTML = '<div class="hint">无文档</div>'; return; }
+  const slides = currentDoc.content.slides || [];
+  const active = canvas.getPageIndex();
+  grid.innerHTML = slides.map((s, i) => {
+    const title = s.blocks?.find((b) => b.type === 'text')?.content?.text || s.name || `第 ${i + 1} 页`;
+    const thumb = (s.blocks || []).map((b) => thumbBlockHtml(b, currentDoc, i, slides.length)).join('');
+    return `<div class="browse-card${i === active ? ' active' : ''}${s.hidden === true ? ' hidden-slide' : ''}" data-bidx="${i}">
+      <div class="browse-thumb"><div class="thumb-stage">${thumb}</div></div>
+      <div class="browse-meta"><span class="browse-no">${i + 1}</span><span class="browse-name">${esc(title)}</span>
+        ${s.section ? `<span class="browse-badge sec">${esc(s.section)}</span>` : ''}
+        ${s.hidden === true ? '<span class="browse-badge">隐藏</span>' : ''}</div>
+      <div class="browse-ops">
+        <button type="button" data-bact="goto">打开</button>
+        <button type="button" data-bact="up" ${i === 0 ? 'disabled' : ''}>上移</button>
+        <button type="button" data-bact="down" ${i === slides.length - 1 ? 'disabled' : ''}>下移</button>
+        <button type="button" data-bact="hide">${s.hidden === true ? '取消隐藏' : '隐藏'}</button>
+        <button type="button" data-bact="del" ${slides.length <= 1 ? 'disabled' : ''}>删除</button>
+      </div>
+    </div>`;
+  }).join('');
+  grid.querySelectorAll('.browse-thumb').forEach((t) => {
+    const st = t.querySelector('.thumb-stage');
+    if (st) st.style.transform = `scale(${(t.clientWidth || 240) / 1920})`;
+  });
+}
+
+function openBrowseView() {
+  if (!currentDoc) { setStatus('请先新建或打开文档', 'fail'); return false; }
+  const el = buildBrowseDom();
+  el.hidden = false;
+  renderBrowseView();
+  setStatus('幻灯片浏览视图（Esc 关闭）', 'muted');
+  return true;
+}
+
+function closeBrowseView() {
+  if (browseEl) browseEl.hidden = true;
+  return true;
+}
+
+function openInNewWindow() {
+  try {
+    const w = window.open(window.location.href, '_blank', 'width=1440,height=900');
+    if (w) { setStatus('已在新窗口打开当前应用', 'ok'); return true; }
+    setStatus('新窗口被宿主拦截：可在外部浏览器打开该地址', 'wait');
+    return false;
+  } catch (_) {
+    setStatus('当前环境不支持新窗口', 'fail');
+    return false;
+  }
+}
+
 function makeBlankDocument(title, canvasType) {
   const now = new Date().toISOString();
   const docId = 'doc-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
@@ -132,6 +386,7 @@ function makeBlankDocument(title, canvasType) {
       format: 'hb', format_version: 1, doc_id: docId, title: title || '未命名',
       canvas: canvasType || 'slide-16x9', cache_format: 'json',
       created_at: now, updated_at: now, app_version: '0.1.0',
+      page_size: pageSizeForCanvas(canvasType),
     },
     content: { slides: [{ id: 's1', name: '第 1 页', notes: '', blocks: [] }] },
     annotations: { rules: [] },
@@ -238,8 +493,10 @@ function loadActiveTabToWorkspace(action) {
   updateTextControls();
   setDirty(dirty);
   updateUndoButtons();
+  renderHistory();
   renderDocTabs();
   syncDrawerTop();
+  refsPane?.render?.();
   if (action) setStatus(`${action}成功`, 'ok');
   // 切换标签时让监听跟随当前文档的 CSV
   if ($('ds-watch').checked && $('ds-csv').value.trim()) startWatch();
@@ -271,7 +528,9 @@ function showNoDocWorkspace() {
   updateDataHealth();
   updateMiniToolbar();
   updateUndoButtons();
+  renderHistory();
   renderDocTabs();
+  refsPane?.render?.();
   setStatus('就绪：新建、打开文档或选择最近文件', 'muted');
 }
 function createTabForDoc(doc, path, action) {
@@ -305,6 +564,9 @@ function closeTab(id, force = false) {
   if (tab.dirty && !force) {
     const ok = typeof window.confirm === 'function' ? window.confirm(`「${tabTitle(tab)}」有未保存更改，确定关闭标签？`) : true;
     if (!ok) return false;
+  }
+  if (tab.dirty && tab.doc?.manifest?.doc_id) {
+    try { invoke('recover_discard', { docId: tab.doc.manifest.doc_id }).catch(() => {}); } catch (_) {}
   }
   docTabs.splice(idx, 1);
   if (activeTabId === id) {
@@ -363,8 +625,16 @@ function startRenameTab(tabEl) {
 
 // ---- 画布 + 编辑器 ----
 let editor = null;
+let rulers = null;
+let guides = null;
+let findReplace = null;
+let formatClip = null;
+let refsPane = null;          // U7a：文献任务窗格控制器
+let lastTextBlockId = '';     // U7a：最近获得焦点的可编辑文本块（插入 [@key] 的目标）
 const canvas = createCanvas($('stage-wrap'), {
   renderBlock,
+  extraCtx: () => ({ groupEditId, cropModeId }),
+  onPlaceholderClick: (def, slide) => onPlaceholderClick(def, slide),
   onNavigate: () => {
     updatePageChrome();
     syncNotes();
@@ -379,11 +649,28 @@ const canvas = createCanvas($('stage-wrap'), {
     renderEmptyPlaceholder();
     renderBlockOptions();
     updateMiniToolbar();
+    decorateBlocksA11y();
+    updateSrStatus();
+    rulers?.sync();
+    guides?.render();
   },
   onZoom: (z) => {
     const el = $('zoom-label');
     if (el) el.textContent = `${Math.round(z * 100)}%`;
+    rulers?.sync();
   },
+});
+rulers = createRulers(canvas, { onCreateGuide: (axis, pos) => guides?.add(axis, pos) });
+guides = initGuides(canvas, {
+  getDoc: () => currentDoc,
+  commit: (label, fn) => withHistory(label, () => {
+    fn();
+    guides?.render();
+    canvas.render();
+    setDirty(true);
+    setStatus(`${label}（未保存）`, 'wait');
+  }),
+  status: (text, cls) => setStatus(text, cls),
 });
 
 const EDIT_LABELS = { move: '移动块', resize: '缩放块', text: '编辑文本', delete: '删除块' };
@@ -401,12 +688,30 @@ editor = createEditor(canvas, {
     if (kind !== 'delete') renderSlides(); // 文本/移动变化更新缩略图
     setStatus(`已修改：${kind}（未保存）`, 'wait');
     updateMiniToolbar();
+    refsPane?.render?.(); // 文本变化 → 被引次数/缺失引用刷新
   },
-  onSelect: () => { renderBlockOptions(); updateMiniToolbar(); },
+  onSelect: (id) => { renderBlockOptions(); updateMiniToolbar(); updateSrStatus(); rememberTextBlockFocus(id); },
   isSnapEnabled: () => { const el = $('chk-snap'); return !el || el.checked; },
+  extraSnapTargets: () => {
+    const out = guides ? guides.snapTargets() : { xs: [], ys: [] };
+    const gridOn = $('chk-snap-grid')?.checked === true;
+    if (gridOn) {
+      for (let i = 1; i < 12; i++) {
+        out.xs.push(i / 12);
+        out.ys.push(i / 12);
+      }
+    }
+    return out;
+  },
+  extraBlocks: () => {
+    if (!groupEditId || !currentDoc) return [];
+    const g = canvas.currentSlide()?.blocks.find((b) => b.id === groupEditId && b.type === 'group');
+    return g?.content?.children || [];
+  },
   onDblClickBlock: (type, block) => {
     if (type === 'chart') { window.__shell?.setPane?.('data'); setStatus('已打开数据窗格（图表绑定）', 'muted'); }
-    else if (type === 'image') { $('file-image').click(); }
+    else if (type === 'image') { toggleCrop(block.id); }
+    else if (type === 'group') { enterGroup(block.id); }
   },
 });
 
@@ -445,6 +750,42 @@ function updateUndoButtons() {
     r.title = history.canRedo() ? `重做：${history.peekRedo()}（Ctrl+Y）` : '没有可重做的操作';
   }
 }
+
+// v0.0.3 #6：右侧历史记录时间线
+function renderHistory() {
+  const list = $('history-list');
+  if (!list) return;
+  if (!currentDoc || !history) { list.innerHTML = '<div class="history-empty">打开文档后显示操作历史</div>'; return; }
+  const { items, cursor } = history.entries();
+  list.innerHTML = items.map((it) => {
+    const cls = ['history-item'];
+    if (it.index === cursor) cls.push('is-current');
+    else if (it.index > cursor) cls.push('is-future');
+    const when = it.index === cursor ? '当前状态' : it.index < cursor ? '撤销至此' : '重做至此';
+    return `<button class="${cls.join(' ')}" data-hist-index="${it.index}" title="${esc(when)}">`
+      + `<span class="hist-idx">${it.index}</span>`
+      + `<span class="hist-label">${esc(it.label)}</span>`
+      + (it.index === cursor ? '<span class="hist-cur">当前</span>' : '')
+      + '</button>';
+  }).join('');
+}
+$('history-list')?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-hist-index]');
+  if (!btn || !currentDoc) return;
+  const target = Number(btn.dataset.histIndex);
+  if (nudgeActive) commitHistory('微调位置');
+  pendingSnap = null;
+  const cursorBefore = history.entries().cursor;
+  const r = history.jumpTo(target, currentDoc);
+  if (!r) { setStatus('已在该状态', 'muted'); return; }
+  applyHistoryDoc(r.doc, r.label || '跳转到历史状态', target < cursorBefore);
+  setStatus(`已跳转：${r.label || '历史状态'}（第 ${target} 步）`, 'wait');
+});
+$('btn-history-clear')?.addEventListener('click', () => {
+  if (!currentDoc) return;
+  history.clear();
+  setStatus('历史记录已清空', 'muted');
+});
 function isDocAtSavedPoint() {
   return !!currentDoc && history.signature(currentDoc) === savedSig;
 }
@@ -493,6 +834,86 @@ const scripts = createScriptPanel({
 });
 window.__hbScripts = scripts;
 
+// ================= U7a：文献任务窗格（第五个图标，Alt+5） =================
+const CITE_TEXT_TYPES = ['text', 'caption', 'header', 'footer'];
+function rememberTextBlockFocus(id) {
+  if (!id || !currentDoc) return;
+  const s = canvas.currentSlide();
+  const b = s?.blocks.find((x) => x.id === id);
+  if (b && CITE_TEXT_TYPES.includes(b.type)) lastTextBlockId = id;
+}
+function lastTextBlock() {
+  if (!currentDoc) return null;
+  const s = canvas.currentSlide();
+  const selId = editor?.getSelectedId?.();
+  const selB = selId ? s?.blocks.find((x) => x.id === selId) : null;
+  if (selB && CITE_TEXT_TYPES.includes(selB.type)) { lastTextBlockId = selB.id; return selB; }
+  const b = s?.blocks.find((x) => x.id === lastTextBlockId);
+  return b && CITE_TEXT_TYPES.includes(b.type) ? b : null;
+}
+function insertCitationIntoText(key) {
+  if (!currentDoc || !key) return false;
+  const marker = `[@${key}]`;
+  const b = lastTextBlock();
+  if (!b) {
+    if (refsPane?.copyText) refsPane.copyText(marker);
+    else { window.__hbCopied = marker; try { navigator.clipboard?.writeText?.(marker)?.catch?.(() => {}); } catch (_) {} }
+    toast(`未选中文本块：已复制 ${marker}（粘贴到正文即可）`, { type: 'info' });
+    setStatus(`已复制引用标记 ${marker}（未选中文本块）`, 'wait');
+    return false;
+  }
+  const selId = editor.getSelectedId();
+  withHistory('插入引用', () => {
+    b.content = b.content || {};
+    const cur = String(b.content.text ?? '');
+    b.content.text = cur && !/\s$/.test(cur) ? `${cur} ${marker}` : `${cur}${marker}`;
+    setDirty(true);
+    canvas.render();
+    renderSlides();
+    renderTree();
+  });
+  if (selId && selId === b.id) { try { editor.selectBlock(b.id); } catch (_) {} }
+  refsPane?.render?.();
+  setStatus(`已插入引用 ${marker}（未保存）`, 'wait');
+  return true;
+}
+refsPane = createRefsPane({
+  getDoc: () => currentDoc,
+  setStatus,
+  commitRefs: (nextRefs, label) => {
+    if (!currentDoc) return false;
+    withHistory(label || '同步文献', () => {
+      currentDoc.references = nextRefs;
+      const caps = Array.isArray(currentDoc.manifest.capabilities) ? currentDoc.manifest.capabilities.slice() : [];
+      if (!caps.includes('refs-zotero')) caps.push('refs-zotero');
+      currentDoc.manifest.capabilities = caps;
+      setDirty(true);
+      canvas.render();
+      renderSlides();
+      renderTree();
+      renderOutline();
+      renderBlockOptions();
+    });
+    refsPane?.render?.();
+    return true;
+  },
+  insertCitation: (key) => insertCitationIntoText(key),
+  locateMissing: ({ page, blockId }) => {
+    if (!currentDoc) return false;
+    const total = currentDoc.content?.slides?.length || 1;
+    if (page >= 1 && page <= total) canvas.goto(page - 1);
+    if (blockId) editor.selectBlock(blockId);
+    setStatus(`已定位缺失引用位置：第 ${page} 页 · ${blockId}`, 'wait');
+    return true;
+  },
+  copyText: (t) => {
+    window.__hbCopied = String(t ?? '');
+    try { if (navigator.clipboard?.writeText) navigator.clipboard.writeText(String(t ?? '')).catch(() => {}); } catch (_) {}
+  },
+  getLastTextBlock: () => lastTextBlock(),
+});
+window.__hbRefs = refsPane;
+
 // U5 导出中心：PPTX / PDF / PNG 统一入口与按页进度 / 取消
 const exportCenter = createExportCenter({
   getDoc: () => currentDoc,
@@ -539,6 +960,218 @@ function updatePageChrome() {
   $('page-info').textContent = total ? `${idx + 1} / ${total}` : '— / —';
   $('btn-prev').disabled = total < 2;
   $('btn-next').disabled = total < 2;
+  renderLayoutSelect();
+}
+
+// ---- W1：母版 / 版式 / 占位符 ----
+let masterView = false;
+let selectedMasterPhId = null;
+let groupEditId = null;      // V5 W2：正在组内编辑的组块 id
+let cropModeId = null;       // V5 W2：正在裁剪的图片块 id
+
+function renderLayoutSelect() {
+  const sel = $('layout-select');
+  if (!sel) return;
+  const layouts = modelOf(currentDoc).layouts || [];
+  const html = layouts.map((l) => `<option value="${l.id}">${l.name || l.id}</option>`).join('');
+  if (sel.innerHTML !== html) sel.innerHTML = html;
+  const cur = currentDoc ? (canvas.currentSlide()?.layout_id || 'layout-blank') : 'layout-blank';
+  sel.value = Array.from(sel.options).some((o) => o.value === cur) ? cur : 'layout-blank';
+  sel.disabled = !currentDoc || masterView;
+}
+
+function changeLayout(layoutId) {
+  if (!currentDoc || masterView) return false;
+  const slide = canvas.currentSlide();
+  if (!slide) return false;
+  const before = history.snapshot(currentDoc);
+  if (!applyLayoutToSlide(currentDoc, slide, layoutId)) return false;
+  canvas.render();
+  editor.refreshSelection();
+  setDirty(true);
+  setStatus(`已切换版式：${layoutOf(currentDoc, slide)?.name || layoutId}（未保存）`, 'wait');
+  renderSlides(); renderTree(); renderOutline(); renderLayoutSelect();
+  commitHistory('切换版式', before);
+  return true;
+}
+
+function onPlaceholderClick(def, slide) {
+  if (!currentDoc || masterView) return;
+  const stamp = Date.now().toString(36);
+  const b = { ...blockFromPlaceholder(def), id: `ph${stamp}${Math.floor(Math.random() * 1000)}` };
+  withHistory('填充占位符', () => {
+    slide.blocks.push(b);
+    canvas.render();
+    editor.selectBlock(b.id);
+    setDirty(true);
+    setStatus(`已添加${def.label || '占位内容'}（未保存）`, 'wait');
+    renderSlides(); renderOutline(); renderBlockOptions();
+  });
+  if (b.type === 'text') editor.editBlock(b.id);
+}
+
+function renderMasterView() {
+  const stage = canvas.slide;
+  if (!stage || !currentDoc) return;
+  const master = masterOf(currentDoc, layoutOf(currentDoc, canvas.currentSlide()));
+  stage.innerHTML = '';
+  const bg = master?.background || '';
+  stage.style.background = bg;
+  const sel = $('master-ph-select');
+  if (sel) {
+    sel.innerHTML = (master?.placeholders || []).map((p) =>
+      `<option value="${p.id}">${p.label || p.id}</option>`).join('');
+    if (selectedMasterPhId) sel.value = selectedMasterPhId;
+  }
+  for (const p of master?.placeholders || []) {
+    const el = document.createElement('div');
+    el.className = `master-ph${p.id === selectedMasterPhId ? ' active' : ''}`;
+    el.dataset.phId = p.id;
+    el.textContent = `${p.label || p.id} · ${p.type || 'body'}`;
+    const r = p.rect || {};
+    el.style.left = `${(r.x ?? 0.05) * 100}%`;
+    el.style.top = `${(r.y ?? 0.2) * 100}%`;
+    el.style.width = `${(r.w ?? 0.9) * 100}%`;
+    el.style.height = `${(r.h ?? 0.2) * 100}%`;
+    el.addEventListener('click', (ev) => { ev.stopPropagation(); selectMasterPh(p.id); });
+    stage.appendChild(el);
+  }
+}
+
+function selectMasterPh(id) {
+  selectedMasterPhId = id;
+  const master = masterOf(currentDoc, layoutOf(currentDoc, canvas.currentSlide()));
+  const def = (master?.placeholders || []).find((p) => p.id === id);
+  if (!def) return;
+  const r = def.rect || {};
+  const set = (elId, v) => { const e = $(elId); if (e) e.value = v; };
+  set('master-ph-x', Math.round((r.x ?? 0.05) * 100));
+  set('master-ph-y', Math.round((r.y ?? 0.2) * 100));
+  set('master-ph-w', Math.round((r.w ?? 0.9) * 100));
+  set('master-ph-h', Math.round((r.h ?? 0.2) * 100));
+  set('master-ph-style', def.style || 'body');
+  renderMasterView();
+}
+
+function updateMasterPh() {
+  if (!masterView || !currentDoc || !selectedMasterPhId) return;
+  const master = masterOf(currentDoc, layoutOf(currentDoc, canvas.currentSlide()));
+  const def = (master?.placeholders || []).find((p) => p.id === selectedMasterPhId);
+  if (!def) return;
+  const num = (id, lo, hi, dflt) => {
+    const v = Number($(id)?.value);
+    return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) / 100 : dflt;
+  };
+  const before = history.snapshot(currentDoc);
+  def.rect = {
+    x: num('master-ph-x', 0, 100, def.rect?.x ?? 0.05),
+    y: num('master-ph-y', 0, 100, def.rect?.y ?? 0.2),
+    w: num('master-ph-w', 2, 100, def.rect?.w ?? 0.9),
+    h: num('master-ph-h', 2, 100, def.rect?.h ?? 0.2),
+  };
+  def.style = $('master-ph-style')?.value || def.style || 'body';
+  setDirty(true);
+  setStatus('母版占位符已改（未保存）', 'wait');
+  renderMasterView();
+  commitHistory('修改母版占位符', before);
+}
+
+function enterMasterView() {
+  if (!currentDoc || masterView) return false;
+  ensureModel(currentDoc);
+  masterView = true;
+  document.body.classList.add('master-view');
+  const bar = $('master-bar');
+  if (bar) bar.hidden = false;
+  selectedMasterPhId = masterOf(currentDoc)?.placeholders?.[0]?.id || null;
+  renderMasterView();
+  if (selectedMasterPhId) selectMasterPh(selectedMasterPhId);
+  setStatus('母版视图：修改占位符后所有使用该母版的页同步变化', 'muted');
+  return true;
+}
+
+function exitMasterView() {
+  if (!masterView) return false;
+  masterView = false;
+  document.body.classList.remove('master-view');
+  const bar = $('master-bar');
+  if (bar) bar.hidden = true;
+  canvas.render();
+  editor.refreshSelection();
+  return true;
+}
+
+// ---- W2：组合 / 取消组合 / 组内编辑 / 图片裁剪 ----
+function groupSelected() {
+  if (!currentDoc || masterView) return false;
+  const s = canvas.currentSlide();
+  const ids = editor.getSelectedIds();
+  const blocks = (s?.blocks || []).filter((b) => ids.includes(b.id) && !b.locked);
+  if (blocks.length < 2) { setStatus('请选中至少 2 个未锁定块', 'muted'); return false; }
+  const g = groupFromBlocks(blocks, newId('g'));
+  const keep = new Set(ids);
+  const before = history.snapshot(currentDoc);
+  s.blocks = s.blocks.filter((b) => !keep.has(b.id));
+  s.blocks.push(g);
+  canvas.render();
+  editor.selectBlock(g.id);
+  setDirty(true);
+  setStatus(`已组合 ${blocks.length} 个块（未保存）`, 'wait');
+  renderSlides(); renderTree(); renderOutline(); renderBlockOptions();
+  commitHistory('组合块', before);
+  return true;
+}
+
+function ungroupSelected() {
+  if (!currentDoc || masterView) return false;
+  const s = canvas.currentSlide();
+  const id = editor.getSelectedId();
+  const g = (s?.blocks || []).find((b) => b.id === id && b.type === 'group');
+  if (!g) { setStatus('请先选中一个组', 'muted'); return false; }
+  const before = history.snapshot(currentDoc);
+  const children = ungroupChildren(g);
+  const at = s.blocks.indexOf(g);
+  s.blocks.splice(at, 1, ...children);
+  if (groupEditId === g.id) groupEditId = null;
+  canvas.render();
+  editor.selectMany(children.map((c) => c.id));
+  setDirty(true);
+  setStatus(`已取消组合（${children.length} 个块，未保存）`, 'wait');
+  renderSlides(); renderTree(); renderOutline(); renderBlockOptions();
+  commitHistory('取消组合', before);
+  return true;
+}
+
+function enterGroup(id) {
+  if (!currentDoc || !id) return false;
+  const g = canvas.currentSlide()?.blocks.find((b) => b.id === id && b.type === 'group');
+  if (!g) return false;
+  groupEditId = id;
+  canvas.render();
+  setStatus('组内编辑：子块可直接拖动；Esc 退出组', 'muted');
+  return true;
+}
+
+function exitGroup() {
+  if (!groupEditId) return false;
+  groupEditId = null;
+  canvas.render();
+  editor.refreshSelection();
+  return true;
+}
+
+function toggleCrop(id) {
+  if (!currentDoc) return false;
+  const s = canvas.currentSlide();
+  const b = (s?.blocks || []).find((x) => x.id === id && x.type === 'image');
+  if (!b) return false;
+  cropModeId = cropModeId === id ? null : id;
+  // 进入裁剪时确保属性窗格指向该图片，否则 crop-* 会改到上一个选中块。
+  if (cropModeId) editor.selectBlock(id);
+  canvas.render();
+  renderBlockOptions();
+  if (cropModeId) setStatus('裁剪模式：在属性窗格调四边；Esc 退出', 'muted');
+  return true;
 }
 
 // ---- 左侧幻灯片栏（U2：真实缩略图 + 拖拽重排） ----
@@ -570,12 +1203,13 @@ function thumbBlockHtml(b, doc, pageIndex, total) {
   const c = b.content || {};
   if (b.type === 'text') {
     const st = ['h1', 'h2', 'note'].includes(c.style) ? c.style : 'body';
+    const citeTxt = compilePlain(c.text || '', buildCitationIndex(doc));
     const extra = [
       c.bold === true ? 'font-weight:700' : '',
       c.align ? `text-align:${c.align}` : '',
       resolveTextColor(c.color) ? `color:${resolveTextColor(c.color)}` : '',
     ].filter(Boolean).join(';');
-    return `<div class="th-blk th-${st}" style="${pos}${extra ? ';' + extra : ''}">${esc(c.text || '')}</div>`;
+    return `<div class="th-blk th-${st}" style="${pos}${extra ? ';' + extra : ''}">${esc(citeTxt)}</div>`;
   }
   if (b.type === 'chart' || b.type === 'image') {
     const src = thumbAssetSrc(c.asset, doc);
@@ -583,39 +1217,43 @@ function thumbBlockHtml(b, doc, pageIndex, total) {
       : `<div class="th-blk th-missing" style="${pos}"></div>`;
   }
   if (b.type === 'header') {
-    return `<div class="th-blk th-chrome" style="${pos}">${esc(String(c.text || '').replace(/\{title\}/g, doc.manifest?.title || '').replace(/\{page\}/g, pageIndex + 1).replace(/\{total\}/g, total))}</div>`;
+    const ht = String(c.text || '').replace(/\{title\}/g, doc.manifest?.title || '').replace(/\{page\}/g, pageIndex + 1).replace(/\{total\}/g, total);
+    return `<div class="th-blk th-chrome" style="${pos}">${esc(compilePlain(ht, buildCitationIndex(doc)))}</div>`;
   }
   if (b.type === 'footer') {
-    return `<div class="th-blk th-chrome" style="${pos};border-bottom:none;border-top:2px solid #D0D7DE;align-items:flex-start">${esc(String(c.text || '').replace(/\{title\}/g, doc.manifest?.title || '').replace(/\{page\}/g, pageIndex + 1).replace(/\{total\}/g, total))}</div>`;
+    const ft = String(c.text || '').replace(/\{title\}/g, doc.manifest?.title || '').replace(/\{page\}/g, pageIndex + 1).replace(/\{total\}/g, total);
+    return `<div class="th-blk th-chrome" style="${pos};border-bottom:none;border-top:2px solid #D0D7DE;align-items:flex-start">${esc(compilePlain(ft, buildCitationIndex(doc)))}</div>`;
   }
   if (b.type === 'caption') {
     const pre = c.prefix === '' || c.number === false ? '' : `${c.prefix || '图'} `;
-    return `<div class="th-blk th-caption" style="${pos}">${esc(pre + (c.text || ''))}</div>`;
+    return `<div class="th-blk th-caption" style="${pos}">${esc(pre + compilePlain(c.text || '', buildCitationIndex(doc)))}</div>`;
   }
   if (b.type === 'refs') {
     return `<div class="th-blk th-refs" style="${pos}">${esc(c.title || '参考文献')}</div>`;
   }
   return `<div class="th-blk th-missing" style="${pos}"></div>`;
 }
-function renderSlides() {
-  const root = $('slide-list');
-  if (!root) return;
-  if (!currentDoc) { root.innerHTML = '<div class="hint">新建或打开文档后显示</div>'; return; }
-  const slides = currentDoc.content.slides;
-  const active = canvas.getPageIndex();
-  root.innerHTML = slides.map((s, i) => {
-    const title = s.blocks.find((b) => b.type === 'text')?.content?.text || s.name || `第 ${i + 1} 页`;
-    const thumb = s.blocks.map((b) => thumbBlockHtml(b, currentDoc, i, slides.length)).join('');
-    return `<div class="slide-item ${i === active ? 'active' : ''}" data-idx="${i}" title="拖动重排页面 · 右键更多操作">
-      <div class="slide-thumb"><div class="thumb-stage">${thumb}</div></div>
-      <div class="slide-meta">
-        <span class="slide-no">${i + 1}</span>
-        <span class="name">${esc(title)}</span>
-        <span class="cnt">${s.blocks.length} 块</span>
-      </div>
-      ${slides.length > 1 ? `<button class="slide-del" data-del="${i}" title="删除本页">×</button>` : ''}
-    </div>`;
-  }).join('');
+// U6 性能：大文档（>40 页）缩略图虚拟滚动，仅渲染视口附近 ±3 项 + 上下占位撑高
+const SLIDE_VIRTUAL_MIN = 40;
+const SLIDE_ITEM_FALLBACK_H = 140;
+let slideVirtual = { start: -1, end: -1, active: -1, itemH: SLIDE_ITEM_FALLBACK_H };
+let slideScrollRaf = 0;
+
+function slideItemHtml(s, i, slides, active) {
+  const title = s.blocks.find((b) => b.type === 'text')?.content?.text || s.name || `第 ${i + 1} 页`;
+  const thumb = s.blocks.map((b) => thumbBlockHtml(b, currentDoc, i, slides.length)).join('');
+  return `<div class="slide-item ${i === active ? 'active' : ''}${s.hidden === true ? ' is-hidden' : ''}" data-idx="${i}" title="拖动重排页面 · 右键更多操作">
+    <div class="slide-thumb"><div class="thumb-stage">${thumb}</div></div>
+    <div class="slide-meta">
+      <span class="slide-no">${i + 1}</span>
+      <span class="name">${esc(title)}</span>
+      <span class="cnt">${s.blocks.length} 块</span>${s.hidden === true ? '<span class="slide-badge">隐藏</span>' : ''}
+    </div>
+    ${slides.length > 1 ? `<button class="slide-del" data-del="${i}" title="删除本页" aria-label="删除第 ${i + 1} 页">×</button>` : ''}
+  </div>`;
+}
+
+function scaleThumbs(root) {
   // 缩略图按实际容器宽度精确缩放（1920 → thumb 宽）
   root.querySelectorAll('.slide-thumb').forEach((t) => {
     const st = t.querySelector('.thumb-stage');
@@ -624,10 +1262,75 @@ function renderSlides() {
   });
 }
 
+function measureSlideItemH(root) {
+  const first = root.querySelector('.slide-item');
+  if (first) {
+    const h = first.getBoundingClientRect().height + 8; // + margin-bottom
+    if (h > 20) return h;
+  }
+  return SLIDE_ITEM_FALLBACK_H;
+}
+
+function slideVirtualRange(root, slides, itemH) {
+  const viewH = Math.max(root.clientHeight || 0, 400);
+  const scrollTop = root.scrollTop || 0;
+  const start = Math.max(0, Math.floor(scrollTop / itemH) - 3);
+  const end = Math.min(slides.length, Math.ceil((scrollTop + viewH) / itemH) + 3);
+  return { start, end };
+}
+
+function renderSlides() {
+  const root = $('slide-list');
+  if (!root) return;
+  if (!currentDoc) { root.innerHTML = '<div class="hint">新建或打开文档后显示</div>'; slideVirtual = { start: -1, end: -1, active: -1, itemH: SLIDE_ITEM_FALLBACK_H }; return; }
+  const slides = currentDoc.content.slides;
+  const active = canvas.getPageIndex();
+  if (slides.length <= SLIDE_VIRTUAL_MIN) {
+    root.innerHTML = slides.map((s, i) => slideItemHtml(s, i, slides, active)).join('');
+    scaleThumbs(root);
+    slideVirtual = { start: 0, end: slides.length, active, itemH: SLIDE_ITEM_FALLBACK_H };
+    return;
+  }
+  const itemH = measureSlideItemH(root);
+  let range = slideVirtualRange(root, slides, itemH);
+  // 仅当当前页发生变化且滚出渲染窗口时，自动把滚动位置对齐到当前页（用户手动滚动不被拉回）
+  if (active !== slideVirtual.active && (active < range.start || active >= range.end)) {
+    const viewH = Math.max(root.clientHeight || 0, 400);
+    const target = Math.max(0, Math.min(active * itemH - viewH / 2 + itemH / 2, Math.max(0, slides.length * itemH - viewH)));
+    root.scrollTop = target;
+    range = slideVirtualRange(root, slides, itemH);
+  }
+  const start = range.start;
+  const end = range.end;
+  slideVirtual = { start, end, active, itemH };
+  root.innerHTML = `<div class="slide-spacer" style="height:${Math.round(start * itemH)}px"></div>`
+    + slides.slice(start, end).map((s, k) => slideItemHtml(s, start + k, slides, active)).join('')
+    + `<div class="slide-spacer" style="height:${Math.round((slides.length - end) * itemH)}px"></div>`;
+  scaleThumbs(root);
+}
+
+function onSlideListScroll() {
+  if (!currentDoc || currentDoc.content.slides.length <= SLIDE_VIRTUAL_MIN) return;
+  if (slideScrollRaf) return;
+  slideScrollRaf = requestAnimationFrame(() => {
+    slideScrollRaf = 0;
+    const root = $('slide-list');
+    if (!root || !currentDoc) return;
+    const slides = currentDoc.content.slides;
+    if (slides.length <= SLIDE_VIRTUAL_MIN) return;
+    const itemH = slideVirtual.itemH || SLIDE_ITEM_FALLBACK_H;
+    const { start, end } = slideVirtualRange(root, slides, itemH);
+    const active = canvas.getPageIndex();
+    if (start === slideVirtual.start && end === slideVirtual.end && active === slideVirtual.active) return;
+    renderSlides();
+  });
+}
+
 // 拖拽重排页面（Pointer Events，规避 WebView2 下 HTML5 原生拖放失效）
 const slideListEl = $('slide-list');
 let slideDrag = null;
 let suppressSlideClickUntil = 0;
+slideListEl.addEventListener('scroll', onSlideListScroll, { passive: true });
 
 function clearSlideDragUI() {
   slideListEl.querySelectorAll('.slide-item.dragging, .slide-item.drop-before, .slide-item.drop-after')
@@ -798,7 +1501,7 @@ function renderTree() {
   for (const b of s?.blocks || []) {
     const r = b.rect;
     const tag = (b.type === 'image' || b.type === 'chart') ? String(b.content?.asset || '未导入').split('/').pop()
-      : b.type === 'refs' ? `参考文献 ${(b.content?.items || []).length} 条`
+      : b.type === 'refs' ? `参考文献 ${resolveRefsItems(b, currentDoc).length} 条`
       : String(b.content?.text || '').slice(0, 12);
     lines.push(`<div class="item">${esc(b.id)} · ${esc(b.type)} · (${r.x.toFixed(2)},${r.y.toFixed(2)}) ${r.w.toFixed(2)}×${r.h.toFixed(2)} ${esc(tag)}</div>`);
   }
@@ -877,17 +1580,37 @@ function updateDataHealth() {
   }
 }
 
-function targetBlocksOfDoc() {
+function targetBlocksOfDoc(apply) {
   const out = [];
   if (!currentDoc) return out;
+  const kinds = apply === 'text' ? ['text']
+    : apply === 'image' ? ['image']
+    : ['chart', 'table'];
   currentDoc.content.slides.forEach((s, si) => {
     for (const b of s.blocks || []) {
-      if (b.type === 'chart' || b.type === 'table') out.push({ id: b.id, slide: si + 1, type: b.type });
+      if (kinds.includes(b.type)) out.push({ id: b.id, slide: si + 1, type: b.type });
     }
   });
   return out;
 }
-function chartBlocksOfDoc() { return targetBlocksOfDoc().filter((x) => x.type === 'chart'); }
+function chartBlocksOfDoc() { return targetBlocksOfDoc('data').filter((x) => x.type === 'chart'); }
+
+const BLOCK_TYPE_LABEL = { chart: '图表', table: '表格', text: '文字', image: '图片' };
+/** 切换「应用于」类型：显示对应字段行、重建目标下拉。 */
+function onApplyChange() {
+  const apply = $('an-apply')?.value || 'data';
+  document.querySelectorAll('.an-only-data, .an-only-text, .an-only-image').forEach((row) => {
+    row.style.display = row.classList.contains(`an-only-${apply}`) ? '' : 'none';
+  });
+  const targetSel = $('an-target');
+  if (!targetSel) return;
+  const blocks = targetBlocksOfDoc(apply);
+  const prev = targetSel.value;
+  targetSel.innerHTML = blocks.length
+    ? blocks.map((b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${BLOCK_TYPE_LABEL[b.type] || b.type}（第 ${b.slide} 页）</option>`).join('')
+    : `<option value="">（暂无可标注的${apply === 'text' ? '文字' : apply === 'image' ? '图片' : '图表/表格'}块）</option>`;
+  if (blocks.some((b) => b.id === prev)) targetSel.value = prev;
+}
 
 function renderRules() {
   const doc = currentDoc;
@@ -895,12 +1618,13 @@ function renderRules() {
   const targetSel = $('an-target');
   if (!doc || !list || !targetSel) return;
 
-  // 目标块下拉（文档内所有 chart / table 块；保留当前选择）
-  const blocks = targetBlocksOfDoc();
+  // 目标块下拉（按当前「应用于」类型过滤；保留当前选择）
+  const apply = $('an-apply')?.value || 'data';
+  const blocks = targetBlocksOfDoc(apply);
   const prevTarget = targetSel.value;
   targetSel.innerHTML = blocks.length
-    ? blocks.map((b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${b.type === 'table' ? '表格' : '图表'}（第 ${b.slide} 页）</option>`).join('')
-    : '<option value="">（暂无可标注的图表/表格块，先刷新数据或插入表格）</option>';
+    ? blocks.map((b) => `<option value="${esc(b.id)}">${esc(b.id)} · ${BLOCK_TYPE_LABEL[b.type] || b.type}（第 ${b.slide} 页）</option>`).join('')
+    : `<option value="">（暂无可标注的${apply === 'text' ? '文字' : apply === 'image' ? '图片' : '图表/表格'}块）</option>`;
   if (blocks.some((b) => b.id === prevTarget)) targetSel.value = prevTarget;
 
   const errById = new Map(lastAnErrors.map((e) => [e.ruleId, e.message]));
@@ -909,15 +1633,20 @@ function renderRules() {
     list.innerHTML = '<div class="hint">暂无规则。可用上方模板快速填写，例如 when 填 <code>y == max(y)</code>，do 选 marker，标签填「峰值」。</div>';
     return;
   }
-  list.innerHTML = rules.map((r) => {
+  list.innerHTML = rules.map((r, i) => {
     const err = errById.get(r.id);
-    const doTxt = `${r.do?.kind || 'marker'}${r.do?.label ? `「${r.do.label}」` : ''}`;
+    const apply = r.apply || 'data';
+    const doTxt = apply === 'text' ? `样式「${r.do?.style || 'note'}」`
+      : apply === 'image' ? `变换${r.do?.transform?.rotate ? ` ${r.do.transform.rotate}°` : ''}${r.do?.transform?.flip_h ? ' 水平翻' : ''}${r.do?.transform?.flip_v ? ' 垂直翻' : ''}`
+      : `${r.do?.kind || 'marker'}${r.do?.label ? `「${r.do.label}」` : ''}`;
+    const cond = apply === 'data' ? esc(r.when) : esc(`${r.match?.mode || 'wildcard'}:${r.match?.pattern || ''}`);
     const hits = lastAnHits[r.id] || 0;
     const disabled = r.enabled === false;
     return `<div class="rule-item ${editingRuleId === r.id ? 'active' : ''} ${err ? 'err' : ''} ${disabled ? 'disabled' : ''}" data-rule="${esc(r.id)}">
       <button class="rule-del" data-del="${esc(r.id)}" title="删除规则">×</button>
-      <div><input type="checkbox" class="rule-enable" data-toggle-rule="${esc(r.id)}" ${disabled ? '' : 'checked'} title="启用 / 停用规则" /> <b>${esc(r.id)}</b> · 目标 <code>${esc(r.target)}</code> · ${esc(r.scope)} · <span class="rule-hit">${disabled ? '已停用' : err ? '异常' : `命中 ${hits} 处`}</span></div>
-      <div><code>${esc(r.when)}</code> → ${esc(doTxt)}</div>
+      <div><input type="checkbox" class="rule-enable" data-toggle-rule="${esc(r.id)}" ${disabled ? '' : 'checked'} title="启用 / 停用规则" /> <b>${esc(r.id)}</b> · <span class="rule-apply-tag">${apply === 'text' ? '文字' : apply === 'image' ? '图片' : '数据'}</span> · 目标 <code>${esc(r.target)}</code>${apply === 'data' ? ` · ${esc(r.scope)}` : ''} · <span class="rule-hit">${disabled ? '已停用' : err ? '异常' : `命中 ${hits} 处`}</span></div>
+      <div><code>${cond}</code> → ${esc(doTxt)}</div>
+      <div class="rule-layer-ops"><button data-rule-up="${esc(r.id)}" ${i === 0 ? 'disabled' : ''} title="上移（图层顺序）">↑</button><button data-rule-down="${esc(r.id)}" ${i === rules.length - 1 ? 'disabled' : ''} title="下移（图层顺序）">↓</button></div>
       ${err ? `<div style="color:#CF222E">异常：${esc(err)}</div>` : ''}
     </div>`;
   }).join('');
@@ -926,19 +1655,43 @@ function renderRules() {
 function resetRuleForm() {
   editingRuleId = null;
   const tpl = $('an-template'); if (tpl) tpl.value = '';
+  if ($('an-apply')) $('an-apply').value = 'data';
   $('an-when').value = '';
   $('an-label').value = '';
   $('an-fill').value = '';
+  if ($('an-match')) $('an-match').value = '';
+  if ($('an-match-mode')) $('an-match-mode').value = 'wildcard';
+  if ($('an-match-field')) $('an-match-field').value = 'alt';
+  if ($('an-style')) $('an-style').value = 'note';
+  if ($('an-rotate')) $('an-rotate').value = '0';
+  if ($('an-scale')) $('an-scale').value = '1';
+  if ($('an-flip-h')) $('an-flip-h').checked = false;
+  if ($('an-flip-v')) $('an-flip-v').checked = false;
+  if ($('an-auto-fit')) $('an-auto-fit').checked = false;
   $('btn-add-rule').textContent = '添加规则';
   $('btn-add-rule').classList.add('primary');
+  onApplyChange();
 }
 
 function loadRuleToForm(rule) {
   editingRuleId = rule.id;
-  const blocks = chartBlocksOfDoc();
+  const apply = rule.apply || 'data';
+  if ($('an-apply')) $('an-apply').value = apply;
+  onApplyChange();
+  const blocks = targetBlocksOfDoc(apply);
   if (blocks.some((b) => b.id === rule.target)) $('an-target').value = rule.target;
+  else { const opt = document.createElement('option'); opt.value = rule.target; opt.textContent = rule.target; $('an-target').appendChild(opt); $('an-target').value = rule.target; }
   $('an-scope').value = rule.scope || 'point';
   $('an-when').value = rule.when || '';
+  if ($('an-match-mode')) $('an-match-mode').value = rule.match?.mode || 'wildcard';
+  if ($('an-match')) $('an-match').value = rule.match?.pattern || '';
+  if ($('an-match-field')) $('an-match-field').value = rule.match?.field || 'alt';
+  if ($('an-style')) $('an-style').value = rule.do?.style || 'note';
+  if ($('an-rotate')) $('an-rotate').value = rule.do?.transform?.rotate || 0;
+  if ($('an-scale')) $('an-scale').value = rule.do?.transform?.scale || 1;
+  if ($('an-flip-h')) $('an-flip-h').checked = !!rule.do?.transform?.flip_h;
+  if ($('an-flip-v')) $('an-flip-v').checked = !!rule.do?.transform?.flip_v;
+  if ($('an-auto-fit')) $('an-auto-fit').checked = !!rule.do?.transform?.auto_fit;
   $('an-kind').value = rule.do?.kind || 'marker';
   $('an-label').value = rule.do?.label || '';
   $('an-fill').value = rule.do?.fill || '';
@@ -956,27 +1709,50 @@ function nextRuleId() {
 function onSaveRule() {
   if (!currentDoc) { setStatus('请先新建或打开文档', 'fail'); return; }
   const target = $('an-target').value;
-  const when = $('an-when').value.trim();
-  if (!target) { setAnStatus('没有可标注的图表块：先刷新数据生成图表', 'fail'); return; }
-  if (!when) { setAnStatus('when 表达式不能为空', 'fail'); return; }
-  const dto = {
-    kind: $('an-kind').value,
-    label: $('an-label').value.trim() || undefined,
-    fill: $('an-fill').value.trim() || undefined,
-  };
+  const apply = $('an-apply')?.value || 'data';
+  if (!target) { setAnStatus(`没有可标注的${apply === 'text' ? '文字' : apply === 'image' ? '图片' : '图表/表格'}块`, 'fail'); return; }
+
+  // 按应用类型组装规则：data 保持原结构（旧断言依赖），text/image 新增字段
+  let extra = {};
+  if (apply === 'data') {
+    const when = $('an-when').value.trim();
+    if (!when) { setAnStatus('when 表达式不能为空', 'fail'); return; }
+    extra = {
+      scope: $('an-scope').value,
+      when,
+      do: { kind: $('an-kind').value, label: $('an-label').value.trim() || undefined, fill: $('an-fill').value.trim() || undefined },
+    };
+  } else if (apply === 'text') {
+    const pattern = $('an-match').value.trim();
+    if (!pattern) { setAnStatus('匹配表达式不能为空', 'fail'); return; }
+    extra = {
+      match: { mode: $('an-match-mode').value, pattern },
+      do: { style: $('an-style').value, label: $('an-label').value.trim() || undefined },
+    };
+  } else {
+    const pattern = $('an-match').value.trim();
+    if (!pattern) { setAnStatus('匹配表达式不能为空', 'fail'); return; }
+    const transform = {
+      rotate: Number($('an-rotate').value) || 0,
+      scale: Number($('an-scale').value) || 1,
+      flip_h: $('an-flip-h').checked,
+      flip_v: $('an-flip-v').checked,
+      auto_fit: $('an-auto-fit').checked,
+    };
+    extra = {
+      match: { mode: $('an-match-mode').value, pattern, field: $('an-match-field').value },
+      do: { transform },
+    };
+  }
+
   const isEdit = !!editingRuleId;
   withHistory(isEdit ? '更新规则' : '添加规则', () => {
     const rules = currentDoc.annotations.rules || (currentDoc.annotations.rules = []);
     if (editingRuleId) {
       const r = rules.find((x) => x.id === editingRuleId);
-      if (r) {
-        r.target = target;
-        r.scope = $('an-scope').value;
-        r.when = when;
-        r.do = dto;
-      }
+      if (r) { Object.assign(r, { target, apply }, extra); }
     } else {
-      rules.push({ id: nextRuleId(), target, scope: $('an-scope').value, when, do: dto, note: '', enabled: true });
+      rules.push({ id: nextRuleId(), target, apply, note: '', enabled: true, ...extra });
     }
     setDirty(true);
     setStatus(isEdit ? '规则已更新（未保存）' : '规则已添加（未保存）', 'wait');
@@ -1032,6 +1808,7 @@ function applyHistoryDoc(nextDoc, label, isUndo) {
   updateDataHealth();
   updateMiniToolbar();
   scripts.syncDoc(currentChartScript());
+  refsPane?.render?.();
   const atSaved = isDocAtSavedPoint();
   setDirty(!atSaved);
   setStatus(`${isUndo ? '已撤销' : '已重做'}：${label}${atSaved ? '（已回到保存点）' : '（未保存）'}`, 'wait');
@@ -1318,10 +2095,16 @@ function updateMiniToolbar() {
     el.disabled = !isText; el.style.display = isText ? '' : 'none';
     if (isText) el.value = TEXT_COLORS[b.content?.color] ? b.content.color : '';
   });
-  for (const id of ['mini-bold', 'mini-align-left', 'mini-align-center', 'mini-align-right']) {
+  for (const id of ['mini-bold', 'mini-italic', 'mini-underline', 'mini-strike', 'mini-clear', 'mini-size',
+    'mini-align-left', 'mini-align-center', 'mini-align-right']) {
     set(id, (el) => { el.disabled = !isText; el.style.display = isText ? '' : 'none'; });
   }
   set('mini-bold', (el) => el.classList.toggle('active', !!(isText && b.content?.bold === true)));
+  const firstMark = (b.content?.runs || [])[0]?.m || {};
+  set('mini-italic', (el) => el.classList.toggle('active', !!(isText && firstMark.i)));
+  set('mini-underline', (el) => el.classList.toggle('active', !!(isText && firstMark.u)));
+  set('mini-strike', (el) => el.classList.toggle('active', !!(isText && firstMark.strike)));
+  set('mini-size', (el) => { el.value = firstMark.size ? String(Math.round(firstMark.size / 2)) : ''; });
   const al = b.content?.align || 'left';
   for (const [id, mode] of [['mini-align-left', 'left'], ['mini-align-center', 'center'], ['mini-align-right', 'right']]) {
     set(id, (el) => el.classList.toggle('active', isText && al === mode));
@@ -1381,6 +2164,11 @@ function buildSlideContextItems(idx, blank) {
     { action: 'slide-insert-before', label: '在上方插入新页' },
     { action: 'slide-insert-after', label: '在下方插入新页' },
     { action: 'slide-duplicate', label: '复制本页' },
+    { action: 'slide-layout', label: '更改版式…' },
+    { action: 'slide-toggle-hidden', label: currentDoc?.content.slides[idx]?.hidden === true ? '取消隐藏本页' : '隐藏本页（演示跳过）' },
+    { action: 'slide-set-section', label: '设置节…' },
+    { action: 'slide-cycle-transition', label: '循环切换效果' },
+    { action: 'slide-browse-view', label: '幻灯片浏览视图' },
     { sep: true },
     { action: 'slide-move-up', label: '上移', disabled: idx === 0 },
     { action: 'slide-move-down', label: '下移', disabled: idx === count - 1 },
@@ -1418,6 +2206,7 @@ function buildContextItems(block, scope = 'canvas', slideIdx = null) {
     items.push({ action: 'duplicate', label: '快速复制', kbd: 'Ctrl+D' });
     items.push({ action: 'delete', label: '删除', kbd: 'Delete' });
     items.push({ action: 'lock', label: blocksAllLocked() ? '解锁' : '锁定' });
+    items.push({ action: 'group', label: '组合', kbd: 'Ctrl+G' });
     return items;
   }
   const t = block.type;
@@ -1429,6 +2218,10 @@ function buildContextItems(block, scope = 'canvas', slideIdx = null) {
     items.push({ action: 'align-right', label: '右对齐' });
   } else if (t === 'image') {
     items.push({ action: 'replace-image', label: '替换图片…' });
+    items.push({ action: 'crop-image', label: cropModeId === block.id ? '退出裁剪' : '裁剪图片' });
+  } else if (t === 'group') {
+    items.push({ action: 'edit-group', label: '组内编辑' });
+    items.push({ action: 'ungroup', label: '取消组合', kbd: 'Ctrl+Shift+G' });
   } else if (t === 'chart') {
     items.push({ action: 'refresh-chart', label: '刷新图表', kbd: 'Ctrl+Alt+R' });
     items.push({ action: 'open-data', label: '数据绑定（数据窗格）' });
@@ -1510,6 +2303,17 @@ function runCtxAction(action) {
     case 'slide-insert-before': if (idx !== null) insertSlideAt(idx); break;
     case 'slide-insert-after': if (idx !== null) insertSlideAt(idx + 1); break;
     case 'slide-duplicate': if (idx !== null) insertSlideAt(idx + 1, currentDoc?.content.slides[idx]); break;
+    case 'slide-layout': {
+      document.querySelector('.tab[data-tab="start"]')?.click();
+      const sel = $('layout-select');
+      if (sel) { sel.disabled = false; sel.focus(); }
+      setStatus('在「开始 → 版式」选择当前页版式', 'muted');
+      break;
+    }
+    case 'slide-toggle-hidden': if (idx !== null) toggleSlideHidden(idx); break;
+    case 'slide-set-section': if (idx !== null) promptSlideSection(idx); break;
+    case 'slide-cycle-transition': if (idx !== null) cycleSlideTransition(idx); break;
+    case 'slide-browse-view': openBrowseView(); break;
     case 'slide-move-up': if (idx !== null && idx > 0) reorderSlide(idx, idx - 1); break;
     case 'slide-move-down': if (idx !== null && idx < (currentDoc?.content.slides.length || 0) - 1) reorderSlide(idx, idx + 1); break;
     case 'slide-delete': if (idx !== null) withHistory('删除页', () => {
@@ -1524,6 +2328,10 @@ function runCtxAction(action) {
     case 'align-center': setTextAlign('center'); break;
     case 'align-right': setTextAlign('right'); break;
     case 'replace-image': if (currentDoc) $('file-image').click(); break;
+    case 'crop-image': { const id = editor.getSelectedId(); if (id) toggleCrop(id); break; }
+    case 'edit-group': { const id = editor.getSelectedId(); if (id) enterGroup(id); break; }
+    case 'ungroup': ungroupSelected(); break;
+    case 'group': groupSelected(); break;
     case 'insert-image': if (currentDoc) $('file-image').click(); break;
     case 'add-text': addBlock('text'); break;
     case 'refresh-chart': onRefreshData(); break;
@@ -1636,6 +2444,18 @@ async function onOpen() {
   } catch (e) { setStatus(`打开异常：${e}`, 'fail'); }
 }
 
+/** U6：保存失败横幅（可操作错误：重试 / 另存为，不静默失败） */
+function showSaveErrorBanner(path, msg) {
+  showBanner({
+    id: 'save-error', type: 'fail',
+    text: `保存失败：${msg || '未知原因'}${path ? `（${path}）` : '（未设置路径）'}`,
+    actions: [
+      { label: '重试', primary: true, onClick: () => onSave() },
+      { label: '另存为…', onClick: () => onSaveAs() },
+    ],
+  });
+}
+
 /** 写入指定路径（不做对话框）；成功后更新最近文档与脏标记 */
 async function saveDocTo(path, okMsg) {
   try {
@@ -1649,10 +2469,15 @@ async function saveDocTo(path, okMsg) {
       renderDocTabs();
       setStatus(okMsg || '保存成功（原子写）', 'ok');
       rememberRecent(path, currentDoc.manifest.title);
+      // U6：保存成功即清除草稿恢复快照与保存失败横幅
+      removeBanner('save-error');
+      try { invoke('recover_discard', { docId: currentDoc.manifest.doc_id || 'doc' }).catch(() => {}); } catch (_) {}
+      toast('已保存', { type: 'ok' });
       return true;
     }
     setStatus(`保存失败：${r?.error || '未知'}`, 'fail');
-  } catch (e) { setStatus(`保存异常：${e}`, 'fail'); }
+    showSaveErrorBanner(path, r?.error || '未知');
+  } catch (e) { setStatus(`保存异常：${e}`, 'fail'); showSaveErrorBanner(path, String(e?.message || e)); }
   return false;
 }
 
@@ -1707,6 +2532,15 @@ function addBlock(type) {
       };
       s.blocks.push(block);
       setStatus('已添加文本块（未保存）', 'wait');
+    } else if (type === 'shape') {
+      block = {
+        id: newId('sh'), type: 'shape', layer: 'layout',
+        rect: { x: 0.3, y: 0.35, w: 0.4, h: 0.25 },
+        content: { shape: 'roundRect', fill: '#B4372A', stroke: { color: '#FFFFFF', width: 2 }, radius: 12,
+          text: { text: '双击编辑文字' } },
+      };
+      s.blocks.push(block);
+      setStatus('已添加形状块（未保存）', 'wait');
     } else {
       block = {
         id: newId('img'), type: 'image', layer: 'layout',
@@ -1715,6 +2549,11 @@ function addBlock(type) {
       };
       s.blocks.push(block);
       setStatus('已添加图片块 · 点「导入图片」选本地文件', 'wait');
+    }
+    // V5 W4：应用样式库默认样式（保留文本/形状内容）
+    if (type === 'text' || type === 'shape') {
+      const def = defaultStyleFor(currentDoc, type === 'shape' ? 'shape' : 'text');
+      if (def) applyPresetToBlock(block, def.id);
     }
     canvas.render();
     editor.selectBlock(block.id); // 新块自动选中，选中框与缩放手柄立即可见
@@ -1913,6 +2752,23 @@ function syncChartOptBox(b) {
   }
   const titleEl = $('opt-chart-title');
   if (titleEl) titleEl.value = c.title || '';
+  const conf = c.options || {};
+  const v2sel = $('opt-chart-value2');
+  if (v2sel) {
+    fillSelectOptions(v2sel, [{ value: '', label: '（无）' }].concat(colItems), null);
+    const want2 = conf.second_column || '';
+    v2sel.value = cols.includes(want2) ? want2 : '';
+  }
+  const lg = $('opt-chart-legend'); if (lg) lg.checked = conf.legend !== false;
+  const lb = $('opt-chart-labels'); if (lb) lb.checked = conf.data_labels === true;
+  const gr = $('opt-chart-grid'); if (gr) gr.checked = conf.grid !== false;
+  const rf = $('opt-chart-ref');
+  if (rf) {
+    const rv = conf.ref_line && typeof conf.ref_line === 'object' ? conf.ref_line.value : conf.ref_line;
+    rf.value = (rv === undefined || rv === null || rv === '') ? '' : rv;
+  }
+  const ax = $('opt-chart-axis-x'); if (ax) ax.value = conf.axis_x || '';
+  const ay = $('opt-chart-axis-y'); if (ay) ay.value = conf.axis_y || '';
   const st = $('opt-chart-status');
   if (st) {
     const boundScript = b.binding?.script || '';
@@ -1982,6 +2838,11 @@ function syncTableOptBox(b) {
   const tit = $('opt-table-title'); if (tit) tit.value = c.title || '';
   const editBtn = $('opt-table-edit-script');
   if (editBtn) editBtn.disabled = !(b.binding?.script || scrSel?.value);
+  const editable = isTableEditable(b);
+  const roBox = $('opt-table-readonly'); if (roBox) roBox.checked = c.readonly === true;
+  const editRow = $('opt-table-edit-row');
+  if (editRow) editRow.style.display = (c.mode === 'static' || inlineSourceIdOf(b)) ? '' : 'none';
+  const ops = $('opt-table-grid-ops'); if (ops) ops.style.display = editable ? '' : 'none';
   const st = $('opt-table-status');
   if (st) {
     if (b._tableError) { st.className = 'hint fail'; st.textContent = `脚本出错，显示上次结果：${b._tableError}`; }
@@ -2000,7 +2861,7 @@ function renderBlockOptions() {
   const boxes = {
     prop: $('prop-ctx'), multi: $('opt-multi'), text: $('opt-text'), image: $('opt-image'),
     chart: $('opt-chart'), table: $('opt-table'), caption: $('opt-caption'),
-    header: $('opt-header'), refs: $('opt-refs'),
+    header: $('opt-header'), refs: $('opt-refs'), shape: $('opt-shape'),
   };
   for (const el of Object.values(boxes)) if (el) el.style.display = 'none';
   const blocks = selectedBlocksInSlide();
@@ -2016,14 +2877,36 @@ function renderBlockOptions() {
   $('prop-ctx-title').textContent = `${BLOCK_TYPE_NAMES[b.type] || b.type}属性`;
   $('prop-ctx-id').textContent = b.id;
   const r = b.rect || {};
-  $('prop-x').value = (Number(r.x ?? 0) * 100).toFixed(1);
-  $('prop-y').value = (Number(r.y ?? 0) * 100).toFixed(1);
-  $('prop-w').value = (Number(r.w ?? 0.1) * 100).toFixed(1);
-  $('prop-h').value = (Number(r.h ?? 0.1) * 100).toFixed(1);
+  const unit = $('prop-unit')?.value || 'pct';
+  const fmt = (v, axis, dflt) => unit === 'pct' ? (Number(v ?? dflt) * 100).toFixed(1)
+    : normToUnit(v ?? dflt, axis, unit, currentDoc).toFixed(2);
+  $('prop-x').value = fmt(r.x, 'x', 0);
+  $('prop-y').value = fmt(r.y, 'y', 0);
+  $('prop-w').value = fmt(r.w, 'x', 0.1);
+  $('prop-h').value = fmt(r.h, 'y', 0.1);
+  $('prop-rotate').value = Number(b.rotate) || 0;
+  $('prop-opacity').value = b.opacity == null ? 1 : b.opacity;
+  $('prop-flip-h').checked = b.flip_h === true;
+  $('prop-flip-v').checked = b.flip_v === true;
+  $('prop-shadow').value = b.shadow || '';
   $('prop-lock').checked = b.locked === true;
 
   if (b.type === 'text') { displayOf(boxes.text, true); syncTextOptBox(b); }
-  else if (b.type === 'image') { displayOf(boxes.image, true); syncImageOptBox(b); }
+  else if (b.type === 'image') {
+    displayOf(boxes.image, true); syncImageOptBox(b);
+    const cropBox = $('opt-image-crop-fields');
+    if (cropBox) cropBox.style.display = cropModeId === b.id ? '' : 'none';
+    const crop = b.content?.crop || {};
+    for (const k of ['l', 't', 'r', 'b']) { const el = $(`crop-${k}`); if (el) el.value = Number(crop[k]) || 0; }
+  }
+  else if (b.type === 'shape') {
+    displayOf(boxes.shape, true);
+    const c = b.content || {};
+    if ($('opt-shape-kind')) $('opt-shape-kind').value = c.shape || 'rect';
+    if ($('opt-shape-fill')) $('opt-shape-fill').value = c.fill || '';
+    if ($('opt-shape-stroke')) $('opt-shape-stroke').value = c.stroke?.color || '';
+    if ($('opt-shape-text')) $('opt-shape-text').value = typeof c.text === 'string' ? c.text : (c.text?.text || '');
+  }
   else if (b.type === 'chart') { displayOf(boxes.chart, true); syncChartOptBox(b); }
   else if (b.type === 'table') { displayOf(boxes.table, true); syncTableOptBox(b); }
   else if (b.type === 'caption') {
@@ -2062,15 +2945,24 @@ function mutateSelectedBlock(label, fn) {
 }
 
 function onPropRectChange() {
-  const x = Number($('prop-x').value), y = Number($('prop-y').value);
-  const w = Number($('prop-w').value), h = Number($('prop-h').value);
+  const unit = $('prop-unit')?.value || 'pct';
+  const conv = (id, axis) => {
+    const v = Number($(id)?.value);
+    return Number.isFinite(v) ? (unit === 'pct' ? v / 100 : unitToNorm(v, axis, unit, currentDoc)) : NaN;
+  };
+  const x = conv('prop-x', 'x'), y = conv('prop-y', 'y');
+  const w = conv('prop-w', 'x'), h = conv('prop-h', 'y');
   if (![x, y, w, h].every(Number.isFinite)) { renderBlockOptions(); return; }
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
   const rect = {
-    x: clamp(x / 100, 0, 1), y: clamp(y / 100, 0, 1),
-    w: clamp(w / 100, 0.02, 1), h: clamp(h / 100, 0.02, 1),
+    x: clamp(x, 0, 1), y: clamp(y, 0, 1),
+    w: clamp(w, 0.02, 1), h: clamp(h, 0.02, 1),
   };
-  mutateSelectedBlock('调整位置尺寸', (b) => { b.rect = { ...b.rect, ...rect }; });
+  mutateSelectedBlock('调整位置尺寸', (b) => {
+    const r0 = b.rect || rect;
+    if (b.type === 'group') transformGroupChildren(b, r0, rect);
+    b.rect = { ...b.rect, ...rect };
+  });
 }
 
 function onPropLockChange() {
@@ -2118,47 +3010,79 @@ $('btn-import-image').addEventListener('click', () => {
   $('file-image').click();
 });
 
+/** 把一张图片（字节 + 名称 + mime）写入包内 extras 并落到当前页图片块。文件导入与剪贴板粘贴共用。 */
+async function placeImageAsset(bytes, fileName, mimeHint) {
+  if (!currentDoc) { setStatus('请先新建或打开文档', 'fail'); return false; }
+  const safe = String(fileName || 'image').replace(/[^\w.\-\u4e00-\u9fa5]+/g, '_') || 'image';
+  const assetName = `assets/${safe}`;
+  const mime = mimeHint || mimeOfName(safe);
+  const s = canvas.currentSlide();
+  if (!s) return false;
+  let block = s.blocks.find((b) => b.id === editor.getSelectedId() && b.type === 'image');
+  if (!block) {
+    // 未选中图片块时，复用当前页最后一个空占位图片块（避免残留「图片缺失」占位）
+    for (let i = s.blocks.length - 1; i >= 0; i--) {
+      const b = s.blocks[i];
+      if (b.type === 'image' && !b.content?.asset && !b.content?.src) { block = b; break; }
+    }
+  }
+  const before = history.snapshot(currentDoc);
+  if (!block) {
+    block = {
+      id: newId('img'), type: 'image', layer: 'layout',
+      rect: { x: 0.5, y: 0.35, w: 0.35, h: 0.35 },
+      content: { asset: assetName, alt: safe, mime },
+    };
+    s.blocks.push(block);
+  } else {
+    block.content.asset = assetName;
+    block.content.alt = safe;
+    block.content.mime = mime;
+  }
+  currentDoc.extras[assetName] = Array.from(bytes); // serde Vec<u8> ↔ JS number[]
+  canvas.render();
+  editor.selectBlock(block.id); // 保持选中，便于继续拖动/缩放
+  setDirty(true);
+  setStatus(`已导入 ${safe}（${bytes.length} 字节）→ ${assetName}（未保存）`, 'ok');
+  renderTree(); renderSlides();
+  commitHistory('导入图片', before);
+  return true;
+}
+
 $('file-image').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   e.target.value = '';
   if (!file || !currentDoc) return;
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    const safe = file.name.replace(/[^\w.\-\u4e00-\u9fa5]+/g, '_') || 'image';
-    const assetName = `assets/${safe}`;
-    const mime = file.type || mimeOfName(safe);
-    const s = canvas.currentSlide();
-    if (!s) return;
-    let block = s.blocks.find((b) => b.id === editor.getSelectedId() && b.type === 'image');
-    if (!block) {
-      // 未选中图片块时，复用当前页最后一个空占位图片块（避免残留「图片缺失」占位）
-      for (let i = s.blocks.length - 1; i >= 0; i--) {
-        const b = s.blocks[i];
-        if (b.type === 'image' && !b.content?.asset && !b.content?.src) { block = b; break; }
-      }
-    }
-    if (!block) {
-      block = {
-        id: newId('img'), type: 'image', layer: 'layout',
-        rect: { x: 0.5, y: 0.35, w: 0.35, h: 0.35 },
-        content: { asset: assetName, alt: file.name, mime },
-      };
-      s.blocks.push(block);
-    } else {
-      block.content.asset = assetName;
-      block.content.alt = file.name;
-      block.content.mime = mime;
-    }
-    const before = history.snapshot(currentDoc);
-    currentDoc.extras[assetName] = Array.from(bytes); // serde Vec<u8> ↔ JS number[]
-    canvas.render();
-    editor.selectBlock(block.id); // 保持选中，便于继续拖动/缩放
-    setDirty(true);
-    setStatus(`已导入 ${file.name}（${bytes.length} 字节）→ ${assetName}（未保存）`, 'ok');
-    renderTree(); renderSlides();
-    commitHistory('导入图片', before);
+    await placeImageAsset(bytes, file.name, file.type || mimeOfName(file.name));
   } catch (err) {
     setStatus(`导入异常：${err}`, 'fail');
+  }
+});
+
+// 剪贴板图片粘贴：支持从截图工具 / 浏览器直接 Ctrl+V 生成图片块
+document.addEventListener('paste', async (e) => {
+  const ae = document.activeElement;
+  const tag = ae?.tagName || '';
+  if (ae?.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(tag)) return; // 文本编辑态交给原生
+  if (!currentDoc || presenter.isOpen()) return;
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  for (const it of Array.from(items)) {
+    if (it && it.type && it.type.indexOf('image/') === 0) {
+      const file = it.getAsFile();
+      if (!file) continue;
+      e.preventDefault();
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const ext = (it.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace('svg+xml', 'svg');
+        await placeImageAsset(bytes, `pasted-${Date.now()}.${ext}`, it.type);
+      } catch (err) {
+        setStatus(`图片粘贴失败：${err}`, 'fail');
+      }
+      return;
+    }
   }
 });
 
@@ -2199,6 +3123,10 @@ async function onRefreshData(opts = {}) {
   setPipelineStatus(auto ? '检测到 CSV 变化，自动刷新中…' : '正在处理…', 'wait', true);
   try {
     const script = $('ds-script')?.value || '';
+    if (script && !confirmScriptRun(script)) {
+      if (!opts.fromScript) scripts.recordRun({ ok: false, error: '用户取消' });
+      return { ok: false, cancelled: true, error: '已取消运行未确认来源的脚本' };
+    }
     const args = {
       document: currentDoc,
       sourcePath: $('ds-csv').value.trim(),
@@ -2210,6 +3138,21 @@ async function onRefreshData(opts = {}) {
       script,
       onlyIfChanged: auto,
     };
+    // v0.0.3：内嵌数据表直接把 extras 里的 cache JSON 传给管线，跳过外部文件 ingest
+    const inlineSrc = sourceById(args.sourceId);
+    if (inlineSrc && inlineSrc.type === 'inline') {
+      const name = `cache/${args.sourceId}.json`;
+      const bytes = currentDoc.extras?.[name];
+      if (bytes) {
+        args.inlineCacheJson = new TextDecoder('utf-8').decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+        args.sourcePath = '';
+      } else {
+        if (!auto) setStatus('内嵌数据表缺少缓存，无法出图', 'fail');
+        return { ok: false, error: 'inline cache missing' };
+      }
+    }
+    if (chartRefreshCtx?.chartOptions) args.chartOptions = chartRefreshCtx.chartOptions;
+    if (chartRefreshCtx?.valueColumns) args.valueColumns = chartRefreshCtx.valueColumns;
     const r = await invoke('data_refresh', args);
     if (!r?.ok) {
       setPipelineStatus(`失败：${r?.error || '未知'}`, 'fail');
@@ -2233,6 +3176,7 @@ async function onRefreshData(opts = {}) {
       label_column: args.labelColumn,
       value_column: args.valueColumn,
     };
+    if (args.chartOptions) chartMeta.options = args.chartOptions;
     let chartBlock = s?.blocks.find((b) => b.type === 'chart' && b.content?.asset === args.assetName);
     if (s && !chartBlock) {
       chartBlock = {
@@ -2265,7 +3209,7 @@ async function onRefreshData(opts = {}) {
     selectedSourceId = args.sourceId;
     if ($('ds-source')) $('ds-source').value = args.sourceId;
     renderSourceWorkbench();
-    if ($('ds-watch').checked) {
+    if ($('ds-watch').checked && args.sourcePath && !args.inlineCacheJson) {
       const spec = `${normPath(args.sourcePath)}|${args.sourceId}`;
       if (watchSpec !== spec) startWatch();
     }
@@ -2399,6 +3343,7 @@ async function refreshTableBlock(block) {
     renderBlockOptions();
     return { ok: true, local: true };
   }
+  if (!confirmScriptRun(script)) return { ok: false, cancelled: true, error: '已取消运行未确认来源的脚本' };
   const sid = block.binding?.source || currentSourceId();
   const src = sourceById(sid) || (currentDoc.sources?.sources || [])[0];
   const sourcePath = src?.path ? resolveDocRelative(docPathValue(), src.path) : ($('ds-csv').value.trim() || '');
@@ -2579,6 +3524,18 @@ function onChartOptionChange() {
     b.content.label_column = labelCol;
     b.content.value_column = valueCol;
     b.content.title = title;
+    const opts = {
+      legend: $('opt-chart-legend')?.checked !== false,
+      data_labels: $('opt-chart-labels')?.checked === true,
+      grid: $('opt-chart-grid')?.checked !== false,
+      axis_x: ($('opt-chart-axis-x')?.value || '').trim(),
+      axis_y: ($('opt-chart-axis-y')?.value || '').trim(),
+    };
+    const refRaw = $('opt-chart-ref')?.value;
+    if (refRaw !== undefined && refRaw !== '' && Number.isFinite(Number(refRaw))) opts.ref_line = Number(refRaw);
+    const v2 = $('opt-chart-value2')?.value || '';
+    if (v2 && v2 !== valueCol) opts.second_column = v2;
+    b.content.options = opts;
     b.binding = b.binding || { source: '', script: '', output: b.content.asset || '', refresh: 'watch' };
     if (srcId) b.binding.source = srcId;
   });
@@ -2594,17 +3551,200 @@ async function refreshChartBlock(block) {
     syncDataFilePill();
   }
   $('ds-source').value = srcId;
-  $('ds-chart-type').value = ['bar', 'line', 'scatter', 'waterfall'].includes(c.chart_type) ? c.chart_type : 'bar';
+  const kinds = ['bar', 'hbar', 'line', 'area', 'pie', 'stacked-bar', 'combo', 'scatter', 'waterfall'];
+  $('ds-chart-type').value = kinds.includes(c.chart_type) ? c.chart_type : 'bar';
   $('ds-label').value = c.label_column || '';
   $('ds-value').value = c.value_column || '';
   $('ds-asset').value = c.asset || $('ds-asset').value || 'assets/chart1.svg';
-  const r = await onRefreshData();
+  // v0.0.3：内嵌数据表（type=inline）也可出图——onRefreshData 会走 inlineCacheJson 路径
+  const opts = c.options && typeof c.options === 'object' ? c.options : {};
+  const vcols = [c.value_column, opts.second_column].filter(Boolean);
+  // 图表块绑定的脚本优先作为本次刷新脚本（同时接受 W8 脚本来源确认）
+  const scriptSel = $('ds-script');
+  if (scriptSel) {
+    const sc = block.binding?.script || '';
+    if (sc && !Array.from(scriptSel.options).some((o) => o.value === sc)) {
+      const opt = document.createElement('option');
+      opt.value = sc;
+      opt.textContent = sc;
+      scriptSel.appendChild(opt);
+    }
+    scriptSel.value = sc;
+  }
+  chartRefreshCtx = { chartOptions: Object.keys(opts).length ? opts : null, valueColumns: vcols.length > 1 ? vcols : null };
+  let r;
+  try { r = await onRefreshData(); } finally { chartRefreshCtx = null; }
   const b2 = findBlockById(currentDoc, block.id);
   if (b2) {
     if (r?.ok) delete b2._chartError; else b2._chartError = r?.error || '刷新失败';
   }
   renderBlockOptions();
   return r;
+}
+
+// ---- V5 W5：内嵌数据表 + 表格就地编辑 ----
+function inlineSourceIdOf(block) {
+  const sid = block?.binding?.source || '';
+  if (!sid) return '';
+  const src = sourceById(sid);
+  return src && src.type === 'inline' ? sid : '';
+}
+
+function isTableEditable(block) {
+  if (!block || block.type !== 'table' || block.content?.readonly === true) return false;
+  if (block.binding?.script) return false;
+  const c = block.content || {};
+  if (c.mode === 'static') return true;
+  return Boolean(inlineSourceIdOf(block));
+}
+
+function tableEditModel(block) {
+  if (!block || block.type !== 'table') return null;
+  const c = block.content || {};
+  if (c.mode === 'static') {
+    const cols = (c.columns || []).map(colKey).filter(Boolean);
+    const rows = (Array.isArray(c.rows) ? c.rows : []).map((r) => {
+      if (Array.isArray(r)) { const o = {}; cols.forEach((k, i) => { o[k] = r[i] ?? ''; }); return o; }
+      return r && typeof r === 'object' ? { ...r } : {};
+    });
+    return { kind: 'static', block, cols, rows };
+  }
+  const sid = inlineSourceIdOf(block);
+  if (!sid) return null;
+  const view = readDataView(currentDoc, sid);
+  if (!view) return null;
+  const cols = (view.columns || []).map(colKey).filter(Boolean);
+  const rows = (view.rows || []).map((r) => {
+    const o = {};
+    cols.forEach((k, i) => { o[k] = Array.isArray(r) ? r[i] : r?.[k]; });
+    return o;
+  });
+  return { kind: 'inline', sid, block, cols, rows };
+}
+
+function commitTableEditModel(m) {
+  if (m.kind === 'static') {
+    m.block.content.columns = m.cols.slice();
+    m.block.content.rows = m.rows.map((r) => {
+      const o = {};
+      m.cols.forEach((k) => { o[k] = r[k] ?? ''; });
+      return o;
+    });
+    return;
+  }
+  const rows = m.rows.map((r) => m.cols.map((k) => r[k] ?? ''));
+  const cache = {
+    source_id: m.sid, columns: m.cols.slice(),
+    schema: m.cols.map((k) => ({ name: k, type: 'str' })),
+    rows, row_count: rows.length,
+  };
+  currentDoc.extras = currentDoc.extras || {};
+  currentDoc.extras[`cache/${m.sid}.json`] = Array.from(new TextEncoder().encode(JSON.stringify(cache)));
+}
+
+function tableMutation(blockId, label, fn) {
+  if (!currentDoc) return false;
+  const s = canvas.currentSlide();
+  const b = s?.blocks.find((x) => x.id === blockId);
+  if (!isTableEditable(b)) return false;
+  const m = tableEditModel(b);
+  if (!m) return false;
+  let changed = false;
+  withHistory(label, () => {
+    if (fn(m) === false) return;
+    changed = true;
+    commitTableEditModel(m);
+    canvas.render();
+    applyAnnotations();
+    setDirty(true);
+  });
+  if (changed) { renderBlockOptions(); renderTree(); renderSlides(); }
+  return changed;
+}
+
+function tableSetCell(blockId, rowIndex, col, value) {
+  return tableMutation(blockId, '编辑表格单元格', (m) => {
+    if (!m.rows[rowIndex] || !m.cols.includes(col)) return false;
+    m.rows[rowIndex][col] = String(value ?? '');
+  });
+}
+
+function tableAddRow(blockId) {
+  return tableMutation(blockId, '表格加行', (m) => {
+    const row = {};
+    m.cols.forEach((k) => { row[k] = ''; });
+    m.rows.push(row);
+  });
+}
+
+function tableRemoveRow(blockId) {
+  return tableMutation(blockId, '删除表格末行', (m) => {
+    if (m.rows.length <= 1) return false;
+    m.rows.pop();
+  });
+}
+
+function tableAddColumn(blockId) {
+  return tableMutation(blockId, '表格加列', (m) => {
+    let n = m.cols.length + 1;
+    const used = new Set(m.cols);
+    let key = `列${n}`;
+    while (used.has(key)) { n++; key = `列${n}`; }
+    m.cols.push(key);
+    m.rows.forEach((r) => { r[key] = ''; });
+  });
+}
+
+function tableRemoveColumn(blockId) {
+  return tableMutation(blockId, '删除表格末列', (m) => {
+    if (m.cols.length <= 1) return false;
+    const key = m.cols.pop();
+    m.rows.forEach((r) => { delete r[key]; });
+  });
+}
+
+function tableSetReadonly(blockId, on) {
+  const s = canvas.currentSlide();
+  const b = s?.blocks.find((x) => x.id === blockId);
+  if (!b || b.type !== 'table') return false;
+  withHistory('切换表格只读', () => {
+    b.content = b.content || {};
+    if (on) b.content.readonly = true; else delete b.content.readonly;
+    canvas.render();
+    setDirty(true);
+  });
+  renderBlockOptions();
+  return true;
+}
+
+async function addInlineSource() {
+  if (!currentDoc) { setStatus('请先新建或打开文档', 'fail'); return null; }
+  const beforeSnap = history.snapshot(currentDoc);
+  const used = new Set((currentDoc.sources?.sources || []).map((s) => s.id));
+  let n = 1;
+  while (used.has(`inline${n}`)) n++;
+  const sid = `inline${n}`;
+  const columns = ['项目', '数值', '备注'];
+  const rows = [['项目A', 120, ''], ['项目B', 80, ''], ['项目C', 60, '']];
+  const cache = {
+    source_id: sid, columns,
+    schema: columns.map((k) => ({ name: k, type: 'str' })),
+    rows, row_count: rows.length,
+  };
+  currentDoc.sources = currentDoc.sources || { sources: [] };
+  currentDoc.sources.sources.push({
+    id: sid, name: `内嵌表 ${n}`, type: 'inline', path: '', encoding: 'utf-8-sig',
+    checksum_sha256: '', watch: false, last_loaded: '', cache: `cache/${sid}.json`,
+  });
+  currentDoc.extras = currentDoc.extras || {};
+  currentDoc.extras[`cache/${sid}.json`] = Array.from(new TextEncoder().encode(JSON.stringify(cache)));
+  setDirty(true);
+  commitHistory('添加内嵌数据表', beforeSnap);
+  selectedSourceId = sid;
+  renderSourceWorkbench();
+  renderTree();
+  setStatus(`已添加内嵌数据表 ${sid}（未保存）`, 'ok');
+  return sid;
 }
 
 // ---- 数据工作台（源卡片 / 预览 / 字段 / 错误恢复） ----
@@ -2645,7 +3785,42 @@ function renderSourcePreview(src, view) {
   }
 }
 
+/** v0.0.3 #8-B2：脚本管理器——脚本列表 + 产物（按 binding.script 关联的图/表/文本块）。 */
+function renderScriptManager() {
+  const sl = $('sm-script-list');
+  const ol = $('sm-output-list');
+  const cnt = $('sm-output-count');
+  if (!sl || !ol) return;
+  const doc = currentDoc;
+  const names = doc && typeof scripts?.listScripts === 'function' ? scripts.listScripts() : [];
+  // 脚本列表
+  sl.innerHTML = names.length
+    ? names.map((n) => {
+      const builtin = /^scripts\/(bar|line|scatter|waterfall|table_|table_blank)/.test(n);
+      return `<div class="sm-item" data-sm-script="${esc(n)}"><span class="sm-kind">${builtin ? '内置' : '脚本'}</span><span class="sm-name">${esc(n)}</span></div>`;
+    }).join('')
+    : '<div class="hint">暂无脚本 · 点「新建」或在「脚本」标签插入模板。</div>';
+  // 产物：遍历所有块，按 binding.script / content.script 归类；无脚本绑定的图/表也列出（内置产物）
+  const outputs = [];
+  const typeLabel = { chart: '图', table: '表', text: '文', image: '图' };
+  for (const s of doc?.content?.slides || []) {
+    for (const b of s.blocks || []) {
+      if (!['chart', 'table', 'text', 'image'].includes(b.type)) continue;
+      const script = b.binding?.script || b.content?.script || '';
+      outputs.push({ id: b.id, type: b.type, script, label: b.content?.title || b.content?.alt || b.content?.text || b.id });
+    }
+  }
+  if (cnt) cnt.textContent = String(outputs.length);
+  ol.innerHTML = outputs.length
+    ? outputs.map((o) => {
+      const src = o.script ? esc(o.script.split('/').pop()) : '内置';
+      return `<div class="sm-item" data-sm-output="${esc(o.id)}"><span class="sm-kind">${typeLabel[o.type] || '块'}</span><span class="sm-name">${esc(String(o.label).slice(0, 18))}</span><span class="sm-meta">${src}</span></div>`;
+    }).join('')
+    : '<div class="hint">暂无产物 · 运行脚本生成图 / 表 / 文本后在此列出。</div>';
+}
+
 function renderSourceWorkbench() {
+  renderScriptManager();
   const list = $('source-list');
   if (!list) return;
   const doc = currentDoc;
@@ -2707,7 +3882,7 @@ function selectSource(id) {
 async function importSource({ sourceId, path, encoding = 'utf-8-sig', watch = true, name = '', label = '添加数据源' }) {
   if (!currentDoc) { setStatus('请先新建或打开文档', 'fail'); return false; }
   const beforeSnap = history.snapshot(currentDoc);
-  setStatus(`正在解析 CSV 并导入数据源 ${sourceId}…`, 'wait');
+  setStatus(`正在解析数据文件并导入数据源 ${sourceId}…`, 'wait');
   try {
     const r = await invoke('source_import', { document: currentDoc, sourceId, path, encoding, watch, name });
     if (!r?.ok) { setStatus(`${label}失败：${r?.error || '未知'}`, 'fail'); return false; }
@@ -2746,7 +3921,7 @@ async function refreshSource(id) {
 async function relocateSource(id) {
   const src = sourceById(id);
   if (!src) return;
-  const picked = await pickOpen({ title: '重新定位 CSV 数据源', filters: [FILTER_CSV], defaultPath: src.path ? dirOf(resolveDocRelative(docPathValue(), src.path)) : undefined });
+  const picked = await pickOpen({ title: '重新定位数据源', filters: [FILTER_DATA], defaultPath: src.path ? dirOf(resolveDocRelative(docPathValue(), src.path)) : undefined });
   if (picked.supported) {
     if (!picked.path) return;
     await importSource({
@@ -2829,7 +4004,7 @@ function setWizardPath(path) {
 }
 
 async function wizardPick() {
-  const picked = await pickOpen({ title: '选择 CSV 数据文件', filters: [FILTER_CSV] });
+  const picked = await pickOpen({ title: '选择数据文件', filters: [FILTER_DATA] });
   if (!picked.supported) {
     setStatus('系统文件对话框不可用：可在设置 → 高级 填写 CSV 路径后重试', 'wait');
     return;
@@ -3045,11 +4220,183 @@ async function probeSidecar() {
   }
 }
 
+// ================= U7b/U7c：导入 PowerPoint / Word（sidecar 近似还原 + 降级报告） =================
+const FILTER_DOCX = { name: 'Word 文档', extensions: ['docx'] };
+let importBusy = false;
+let importReportTabId = null;
+let lastImportReport = null;
+
+function closeImportReport() {
+  const d = $('import-report-dialog');
+  if (d) d.hidden = true;
+}
+
+function reportChip(label, value) {
+  return `<span class="ir-chip">${esc(label)} ${esc(String(value ?? 0))}</span>`;
+}
+
+function showImportReport(report, tabId) {
+  const dlg = $('import-report-dialog');
+  if (!dlg) return;
+  importReportTabId = tabId || null;
+  const r = report && typeof report === 'object' ? report : {};
+  lastImportReport = r;
+  const counts = r.counts && typeof r.counts === 'object' ? r.counts : {};
+  const kind = r.kind === 'docx' ? 'Word（.docx）' : 'PowerPoint（.pptx）';
+  const pages = r.pages ?? counts.pages ?? counts.slides ?? 0;
+  const sum = $('import-report-summary');
+  if (sum) {
+    sum.textContent = `已导入 ${r.file || '文档'}（${kind}）：共 ${pages} 页${r.truncated ? '（超出上限已截断）' : ''}。`
+      + (r.kind === 'docx' ? '按内容流重排为 16:9，不保留原版面。' : '近似还原为可编辑块，不承诺版面保真。');
+  }
+  const chips = $('import-report-counts');
+  if (chips) {
+    const rows = [reportChip('页', pages), reportChip('文本块', counts.text ?? 0), reportChip('图片', counts.image ?? 0), reportChip('表格', counts.table ?? 0)];
+    if (r.kind !== 'docx') rows.splice(4, 0, reportChip('备注', counts.notes ?? 0));
+    if (r.truncated) rows.push('<span class="ir-chip" style="color:var(--warning)">已截断</span>');
+    chips.innerHTML = rows.join('');
+  }
+  const deg = $('import-report-degraded');
+  if (deg) {
+    const list = Array.isArray(r.degraded) ? r.degraded : [];
+    const warns = Array.isArray(r.warnings) ? r.warnings : [];
+    let html = '';
+    if (list.length) {
+      const totalDeg = list.reduce((n, x) => n + (Number(x.count) || 0), 0);
+      html += `<div class="import-degraded"><div style="font-weight:600;color:var(--warning)">降级清单（${totalDeg} 项）</div><ul>${list.map((x) => `<li>${esc(x.type || '项目')} × ${esc(String(x.count ?? 0))}：${esc(x.reason || '已跳过')}</li>`).join('')}</ul></div>`;
+    } else {
+      html += '<div class="import-degraded">无降级项（全部元素已映射为可编辑块）</div>';
+    }
+    if (warns.length) html += `<div class="import-degraded"><ul>${warns.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
+    deg.innerHTML = html;
+  }
+  dlg.hidden = false;
+  $('btn-import-open')?.focus();
+}
+
+async function runImport(path, kind) {
+  if (importBusy) { setStatus('正在导入中，请稍候…', 'wait'); return false; }
+  if (!path) return false;
+  const k = kind === 'docx' ? 'docx' : 'pptx';
+  if (k === 'docx') {
+    const ok = typeof window.confirm === 'function'
+      ? window.confirm('Word 文档将按内容流重排为 16:9 幻灯片，不保留原版面。继续导入？')
+      : true;
+    if (!ok) { setStatus('已取消导入', 'muted'); return false; }
+  }
+  importBusy = true;
+  setStatus(`正在导入 ${k === 'docx' ? 'Word' : 'PowerPoint'}：${baseNameOf(path)}…`, 'wait');
+  try {
+    const r = await invoke('import_document', { path, kind: k });
+    if (!r?.ok || !r.document) {
+      const msg = r?.error || '未知错误';
+      setStatus(`导入失败：${msg}`, 'fail');
+      toast(`导入失败：${msg}`, { type: 'fail' });
+      return false;
+    }
+    const doc = r.document;
+    doc.extras = doc.extras || {};
+    if (!doc.annotations) doc.annotations = { rules: [] };
+    if (!doc.sources) doc.sources = { sources: [] };
+    if (!Array.isArray(doc.content?.slides)) { setStatus('导入失败：生成的文档缺少幻灯片', 'fail'); return false; }
+    const rep = r.report || {};
+    const tab = createTabForDoc(doc, '', '导入');
+    tab.dirty = true;
+    setDirty(true);
+    renderDocTabs();
+    showImportReport(rep, tab.id);
+    toast(`已导入 ${doc.content.slides.length} 页（${k === 'pptx' ? 'PowerPoint' : 'Word'}）`, { type: 'ok' });
+    setStatus(`已导入${k === 'pptx' ? ' PowerPoint' : ' Word'} 文档：${doc.content.slides.length} 页（未保存，可另存为 .hb）`, 'ok');
+    return true;
+  } catch (e) {
+    const msg = String(e?.message || e);
+    setStatus(`导入异常：${msg}`, 'fail');
+    toast(`导入失败：${msg}`, { type: 'fail' });
+    return false;
+  } finally {
+    importBusy = false;
+  }
+}
+
+async function onImportKind(kind) {
+  const k = kind === 'docx' ? 'docx' : 'pptx';
+  const picked = await pickOpen({
+    title: k === 'docx' ? '导入 Word 文档（.docx）' : '导入 PowerPoint（.pptx）',
+    filters: [k === 'docx' ? FILTER_DOCX : FILTER_PPTX],
+  });
+  if (!picked.supported) { setStatus('系统文件对话框不可用：无法选择导入文件', 'wait'); return false; }
+  if (!picked.path) { setStatus('已取消导入', 'muted'); return false; }
+  return runImport(picked.path, k);
+}
+
+async function onWelcomeImport() {
+  const picked = await pickOpen({
+    title: '导入文档（PowerPoint .pptx / Word .docx）',
+    filters: [FILTER_PPTX, FILTER_DOCX],
+  });
+  if (!picked.supported) { setStatus('系统文件对话框不可用：无法选择导入文件', 'wait'); return; }
+  if (!picked.path) return;
+  const lower = String(picked.path).toLowerCase();
+  if (lower.endsWith('.docx')) return runImport(picked.path, 'docx');
+  if (lower.endsWith('.pptx')) return runImport(picked.path, 'pptx');
+  setStatus('仅支持导入 .pptx / .docx 文件', 'fail');
+}
+
 // ---- 事件绑定 ----
+$('btn-welcome-import')?.addEventListener('click', () => onWelcomeImport());
+window.addEventListener('hb:import', (e) => { onImportKind(e.detail?.kind); });
+$('btn-import-open')?.addEventListener('click', () => closeImportReport());
+$('btn-import-report-close')?.addEventListener('click', () => closeImportReport());
+$('import-report-dialog')?.addEventListener('click', (e) => { if (e.target === $('import-report-dialog')) closeImportReport(); });
+$('btn-import-discard')?.addEventListener('click', () => {
+  const tabId = importReportTabId;
+  closeImportReport();
+  importReportTabId = null;
+  if (tabId) closeTab(tabId, true);
+  toast('已丢弃导入的文档', { type: 'info' });
+});
 $('btn-add-rule').addEventListener('click', onSaveRule);
+$('an-apply')?.addEventListener('change', onApplyChange);
+// v0.0.3 #8-B2：脚本管理器交互
+$('btn-sm-new')?.addEventListener('click', () => { scripts.newBlank(); });
+$('sm-script-list')?.addEventListener('click', (e) => {
+  const item = e.target.closest('[data-sm-script]');
+  if (item) scripts.openScript(item.dataset.smScript, { expand: true });
+});
+$('sm-output-list')?.addEventListener('click', (e) => {
+  const item = e.target.closest('[data-sm-output]');
+  if (!item) return;
+  const id = item.dataset.smOutput;
+  // 找到块所在页并切过去，再选中
+  const doc = currentDoc;
+  if (!doc) return;
+  doc.content.slides.forEach((s, i) => {
+    if ((s.blocks || []).some((b) => b.id === id)) canvas.goto(i);
+  });
+  editor.selectBlock(id);
+  setStatus(`已定位产物 ${id}`, 'muted');
+});
+/** 图层顺序：上移/下移规则（决定叠加顺序），存回 rules 数组顺序。 */
+function moveRule(id, dir) {
+  if (!currentDoc) return;
+  const rules = currentDoc.annotations.rules || [];
+  const i = rules.findIndex((r) => r.id === id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= rules.length) return;
+  withHistory(dir < 0 ? '上移标注图层' : '下移标注图层', () => {
+    [rules[i], rules[j]] = [rules[j], rules[i]];
+    setDirty(true);
+    renderRules();
+    applyAnnotations();
+  });
+}
 $('rule-list').addEventListener('click', (e) => {
   const del = e.target.closest('[data-del]');
   if (del) { e.stopPropagation(); onDeleteRule(del.dataset.del); return; }
+  const up = e.target.closest('[data-rule-up]');
+  if (up) { e.stopPropagation(); moveRule(up.dataset.ruleUp, -1); return; }
+  const down = e.target.closest('[data-rule-down]');
+  if (down) { e.stopPropagation(); moveRule(down.dataset.ruleDown, 1); return; }
   const item = e.target.closest('[data-rule]');
   if (!item || !currentDoc) return;
   const rule = (currentDoc.annotations.rules || []).find((r) => r.id === item.dataset.rule);
@@ -3113,6 +4460,7 @@ $('btn-save').addEventListener('click', onSave);
 $('btn-add-slide').addEventListener('click', addSlide);
 $('btn-add-text').addEventListener('click', () => addBlock('text'));
 $('btn-add-image').addEventListener('click', () => addBlock('image'));
+$('btn-add-shape')?.addEventListener('click', () => addBlock('shape'));
 $('btn-add-header').addEventListener('click', () => addLayoutBlock('header'));
 $('btn-add-footer').addEventListener('click', () => addLayoutBlock('footer'));
 $('btn-add-caption').addEventListener('click', () => addLayoutBlock('caption'));
@@ -3148,7 +4496,7 @@ $('rerun').addEventListener('click', () => { $('probe-detail').textContent = '';
 
 // ---- U1：数据文件选择（原生对话框）+ 路径回退 ----
 async function onPickCsv() {
-  const picked = await pickOpen({ title: '选择 CSV 数据文件', filters: [FILTER_CSV], defaultPath: dirOf($('ds-csv').value) || undefined });
+  const picked = await pickOpen({ title: '选择数据文件', filters: [FILTER_DATA], defaultPath: dirOf($('ds-csv').value) || undefined });
   if (!picked.supported) {
     setStatus('系统文件对话框不可用：请在 设置 → 高级 填写 CSV 路径', 'wait');
     return;
@@ -3203,8 +4551,41 @@ const ARRANGE_BIND = {
 };
 for (const [id, fn] of Object.entries(ARRANGE_BIND)) bindClick(id, fn);
 
-// 迷你工具栏
-bindClick('mini-bold', toggleBold);
+// W1：版式下拉 / 母版视图
+const layoutSelectEl = $('layout-select');
+if (layoutSelectEl) layoutSelectEl.addEventListener('change', () => changeLayout(layoutSelectEl.value));
+bindClick('btn-master-view', enterMasterView);
+bindClick('btn-master-close', exitMasterView);
+const masterPhSelectEl = $('master-ph-select');
+if (masterPhSelectEl) masterPhSelectEl.addEventListener('change', () => selectMasterPh(masterPhSelectEl.value));
+for (const id of ['master-ph-x', 'master-ph-y', 'master-ph-w', 'master-ph-h', 'master-ph-style']) {
+  const el = $(id);
+  if (el) el.addEventListener('change', updateMasterPh);
+}
+
+// 迷你工具栏：W3 行内格式（编辑态作用于选区，非编辑态进入编辑后作用于全文）
+function inlineFormat(mark, clear = false) {
+  if (!editor.isEditing() && !editor.editSelected()) { setStatus('请先选中文本块', 'muted'); return false; }
+  const ok = editor.applyInlineMark(mark, clear);
+  updateMiniToolbar();
+  return ok;
+}
+const miniBarEl = $('mini-toolbar');
+if (miniBarEl) miniBarEl.addEventListener('mousedown', (e) => {
+  // 不让按钮抢焦点，否则 contenteditable 先失焦提交、选区丢失
+  if (e.target.closest('button')) e.preventDefault();
+});
+bindClick('mini-bold', () => inlineFormat({ b: true }));
+bindClick('mini-italic', () => inlineFormat({ i: true }));
+bindClick('mini-underline', () => inlineFormat({ u: true }));
+bindClick('mini-strike', () => inlineFormat({ strike: true }));
+bindClick('mini-clear', () => inlineFormat(null, true));
+const miniSize = $('mini-size');
+if (miniSize) miniSize.addEventListener('change', () => {
+  const pt = Number(miniSize.value);
+  if (miniSize.value && Number.isFinite(pt)) inlineFormat({ size: Math.round(pt * 2) });
+  else inlineFormat(null, true);
+});
 bindClick('mini-align-left', () => setTextAlign('left'));
 bindClick('mini-align-center', () => setTextAlign('center'));
 bindClick('mini-align-right', () => setTextAlign('right'));
@@ -3213,7 +4594,10 @@ bindClick('mini-delete', () => editor.deleteSelected());
 const miniStyle = $('mini-style');
 if (miniStyle) miniStyle.addEventListener('change', () => setTextStyle(miniStyle.value));
 const miniColor = $('mini-color');
-if (miniColor) miniColor.addEventListener('change', () => setTextColor(miniColor.value));
+if (miniColor) miniColor.addEventListener('change', () => {
+  if (editor.isEditing() && miniColor.value) inlineFormat({ color: miniColor.value });
+  else setTextColor(miniColor.value);
+});
 
 // ---- U3：多文档标签 / 属性窗格 / 数据工作台 / 表格块绑定 ----
 const docTabsBox = $('doc-tabs');
@@ -3238,6 +4622,47 @@ for (const id of ['prop-x', 'prop-y', 'prop-w', 'prop-h']) {
 }
 const propLockEl = $('prop-lock');
 if (propLockEl) propLockEl.addEventListener('change', onPropLockChange);
+const propUnitEl = $('prop-unit');
+if (propUnitEl) propUnitEl.addEventListener('change', renderBlockOptions);
+for (const [id, key] of [['prop-rotate', 'rotate'], ['prop-opacity', 'opacity'], ['prop-shadow', 'shadow'],
+  ['prop-flip-h', 'flip_h'], ['prop-flip-v', 'flip_v']]) {
+  const el = $(id);
+  if (!el) continue;
+  el.addEventListener('change', () => {
+    const v = el.type === 'checkbox' ? el.checked : el.value;
+    mutateSelectedBlock('调整几何', (b) => {
+      if (v === '' || v === false || v === 0 && key === 'rotate') delete b[key];
+      else b[key] = key === 'rotate' || key === 'opacity' ? Number(v) : v;
+    });
+  });
+}
+for (const [id, key] of [['opt-shape-kind', 'shape'], ['opt-shape-fill', 'fill'], ['opt-shape-stroke', 'stroke'], ['opt-shape-text', 'text']]) {
+  const el = $(id);
+  if (!el) continue;
+  el.addEventListener('change', () => {
+    mutateSelectedBlock('修改形状', (b) => {
+      b.content = b.content || {};
+      if (key === 'stroke') b.content.stroke = el.value ? { ...(b.content.stroke || {}), color: el.value } : {};
+      else if (key === 'text') b.content.text = el.value;
+      else b.content[key] = el.value;
+    });
+  });
+}
+bindClick('opt-image-crop', () => { const id = editor.getSelectedId(); if (id) toggleCrop(id); });
+for (const k of ['l', 't', 'r', 'b']) {
+  const el = $(`crop-${k}`);
+  if (!el) continue;
+  el.addEventListener('change', () => {
+    const id = editor.getSelectedId();
+    const s = canvas.currentSlide();
+    const b = id && s ? s.blocks.find((x) => x.id === id) : null;
+    if (!b) return;
+    mutateSelectedBlock('调整裁剪', (blk) => {
+      blk.content = blk.content || {};
+      blk.content.crop = { ...(blk.content.crop || {}), [k]: Math.min(0.45, Math.max(0, Number(el.value) || 0)) };
+    });
+  });
+}
 
 // 属性：多选排列
 bindClick('opt-arr-left', () => alignSelected('left'));
@@ -3270,7 +4695,7 @@ if (optImageAlt) optImageAlt.addEventListener('change', () => {
 });
 
 // 属性：图表
-for (const id of ['opt-chart-source', 'opt-chart-type', 'opt-chart-label', 'opt-chart-value', 'opt-chart-title']) {
+for (const id of ['opt-chart-source', 'opt-chart-type', 'opt-chart-label', 'opt-chart-value', 'opt-chart-value2', 'opt-chart-title', 'opt-chart-legend', 'opt-chart-labels', 'opt-chart-grid', 'opt-chart-ref', 'opt-chart-axis-x', 'opt-chart-axis-y']) {
   const el = $(id);
   if (el) el.addEventListener('change', onChartOptionChange);
 }
@@ -3317,6 +4742,39 @@ bindClick('opt-table-refresh', async () => {
   const b = findBlockById(currentDoc, editor.getSelectedId());
   if (b?.type === 'table') await refreshTableBlock(b);
 });
+// V5 W5：表格编辑（静态表 / 内嵌数据表）
+bindClick('opt-table-add-row', () => { const id = editor.getSelectedId(); if (id) tableAddRow(id); });
+bindClick('opt-table-del-row', () => { const id = editor.getSelectedId(); if (id) tableRemoveRow(id); });
+bindClick('opt-table-add-col', () => { const id = editor.getSelectedId(); if (id) tableAddColumn(id); });
+bindClick('opt-table-del-col', () => { const id = editor.getSelectedId(); if (id) tableRemoveColumn(id); });
+const optTableReadonly = $('opt-table-readonly');
+if (optTableReadonly) optTableReadonly.addEventListener('change', () => {
+  const id = editor.getSelectedId();
+  if (id) tableSetReadonly(id, optTableReadonly.checked);
+});
+canvas.slide.addEventListener('focusout', (e) => {
+  const td = e.target?.closest?.('td[contenteditable="true"]');
+  if (!td) return;
+  const wrap = td.closest('[data-block-id]');
+  const bid = wrap?.dataset.blockId;
+  const ri = Number(td.dataset.rowIndex);
+  const col = td.dataset.col;
+  if (!bid || !Number.isFinite(ri) || !col) return;
+  const s = canvas.currentSlide();
+  const b = s?.blocks.find((x) => x.id === bid);
+  const m = tableEditModel(b);
+  const cur = m?.rows?.[ri]?.[col];
+  const next = td.textContent ?? '';
+  if (String(cur ?? '') === next) return;
+  tableSetCell(bid, ri, col, next);
+});
+canvas.slide.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  const td = e.target?.closest?.('td[contenteditable="true"]');
+  if (!td) return;
+  e.preventDefault();
+  td.blur();
+});
 bindClick('opt-table-edit-script', () => {
   const b = findBlockById(currentDoc, editor.getSelectedId());
   const name = b?.binding?.script || $('opt-table-script')?.value || '';
@@ -3335,6 +4793,16 @@ bindClick('btn-add-table-script-ribbon', () => addTableBlock('script'));
 bindClick('btn-add-table-from-data', () => addTableBlock('builtin'));
 bindClick('btn-add-source', openSourceDialog);
 bindClick('btn-add-source-ribbon', openSourceDialog);
+bindClick('btn-add-inline-source', () => { addInlineSource(); });
+bindClick('btn-browse-view', () => openBrowseView());
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && browseEl && !browseEl.hidden) { e.preventDefault(); e.stopPropagation(); closeBrowseView(); }
+}, true);
+if (docTabsBox) {
+  docTabsBox.addEventListener('dblclick', (e) => {
+    if (e.target.closest('.doc-tab')) openInNewWindow();
+  });
+}
 
 // 数据工作台源卡片操作
 const sourceListBox = $('source-list');
@@ -3398,9 +4866,24 @@ document.addEventListener('keydown', (e) => {
   if (ctrl && !e.altKey && k === 'a') { e.preventDefault(); editor.selectAll(); return; }
   if (ctrl && !e.altKey && k === 'c') { if (editor.hasSelection()) { e.preventDefault(); copySelected(); } return; }
   if (ctrl && !e.altKey && k === 'x') { if (editor.hasSelection()) { e.preventDefault(); cutSelected(); } return; }
-  if (ctrl && !e.altKey && k === 'v') { e.preventDefault(); pasteBlocks(); return; }
+  // 剪贴板含图片时放行给 paste 事件（图片粘贴），否则维持块粘贴
+  const clipItems = (e.clipboardData && e.clipboardData.items) ? Array.from(e.clipboardData.items) : [];
+  const hasImage = clipItems.some((it) => it && it.type && it.type.indexOf('image/') === 0);
+  if (ctrl && !e.altKey && k === 'v') {
+    if (hasImage) return; // 交给 paste 事件处理图片块
+    e.preventDefault(); pasteBlocks(); return;
+  }
   if (ctrl && !e.altKey && k === 'd') { if (editor.hasSelection()) { e.preventDefault(); duplicateSelected(); } return; }
+  if (ctrl && !e.altKey && k === 'g') { e.preventDefault(); if (e.shiftKey) ungroupSelected(); else groupSelected(); return; }
   if (ctrl && !e.altKey && k === 'b') { if (selectedTextBlocks().length) { e.preventDefault(); toggleBold(); } return; }
+  if (ctrl && !e.altKey && k === 'i') { e.preventDefault(); inlineFormat({ i: true }); return; }
+  if (ctrl && !e.altKey && k === 'u') { e.preventDefault(); inlineFormat({ u: true }); return; }
+  if (ctrl && !e.altKey && !e.shiftKey && k === 'p') { e.preventDefault(); onExportPdf(); return; }
+  if (ctrl && !e.altKey && e.key === '0') { e.preventDefault(); canvas.resetZoom(); return; }
+  if (ctrl && !e.altKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); canvas.zoomBy(1.15); return; }
+  if (ctrl && !e.altKey && (e.key === '-' || e.key === '_')) { e.preventDefault(); canvas.zoomBy(1 / 1.15); return; }
+  if (ctrl && e.shiftKey && !e.altKey && (e.key === ']' || e.key === '}')) { e.preventDefault(); reorderZ('front'); return; }
+  if (ctrl && e.shiftKey && !e.altKey && (e.key === '[' || e.key === '{')) { e.preventDefault(); reorderZ('back'); return; }
   if (ctrl && e.shiftKey && !e.altKey && k === 'e') { e.preventDefault(); exportCenter.open(); return; }
 
   if (controlFocused) return;
@@ -3415,6 +4898,9 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'PageDown') { e.preventDefault(); canvas.next(); return; }
 
   if (e.key === 'Escape') {
+    if (masterView) { e.preventDefault(); exitMasterView(); return; }
+    if (cropModeId) { e.preventDefault(); toggleCrop(cropModeId); return; }
+    if (groupEditId) { e.preventDefault(); exitGroup(); return; }
     if (editor.isEditing()) return; // 编辑态由编辑器处理
     if (editor.hasSelection()) { e.preventDefault(); editor.clearSelection(); return; }
     return;
@@ -3460,9 +4946,9 @@ function renderTemplateCards() {
       return `<button class="template-card" data-template="blank" title="新建空白 16:9 文档">${preview}<span class="tc-name">空白 16:9</span><span class="tc-desc">从空白开始</span></button>`;
     }
     return `<button class="template-card" data-template="${t.id}" title="从「${esc(t.name)}」模板新建">${preview}<span class="tc-name">${esc(t.name)}</span><span class="tc-desc">${t.pages} 页 · ${esc(t.desc)}</span></button>`;
-  }).join('') + `<button class="template-card disabled" disabled title="A4 打印画布即将支持（P9）">
+  }).join('') + `<button class="template-card" data-template="a4" title="新建空白 A4 纵向文档">
     <div class="tc-preview"><div class="tc-title-line" style="background:#9AA4B2"></div></div>
-    <span class="tc-name">空白 A4</span><span class="tc-desc">即将支持 · P9</span></button>`;
+    <span class="tc-name">空白 A4</span><span class="tc-desc">纵向打印</span></button>`;
 }
 
 function renderThemeCards() {
@@ -3473,16 +4959,57 @@ function renderThemeCards() {
     <span class="theme-swatch" style="background:${t.palette.primary}"></span>${esc(t.name)}</button>`).join('');
 }
 
+function backgroundValueOf(doc) {
+  const c = doc?.layout?.canvas || {};
+  if (c.backgroundSpec) {
+    const match = BACKGROUND_PRESETS.find((p) => {
+      if (p.type !== c.backgroundSpec.type) return false;
+      if (p.type === 'solid') return p.color === c.backgroundSpec.color;
+      if (p.type === 'gradient') return JSON.stringify(p.stops) === JSON.stringify(c.backgroundSpec.stops) && Number(p.angle) === Number(c.backgroundSpec.angle);
+      if (p.type === 'texture') return p.pattern === c.backgroundSpec.pattern;
+      return false;
+    });
+    if (match) return match.id;
+    if (c.backgroundSpec.type === 'image') return '__image__';
+    return '';
+  }
+  if (c.background) {
+    const m = BACKGROUND_PRESETS.find((p) => p.type === 'solid' && p.color === c.background);
+    return m ? m.id : '';
+  }
+  return '';
+}
+
 function syncDocThemePanel() {
   renderThemeCards();
   const t = currentDoc ? resolveTheme(currentDoc) : null;
   const bg = $('doc-bg-select');
   if (bg) {
-    const val = currentDoc?.layout?.canvas?.background || '';
+    if (bg.options.length !== BACKGROUND_PRESETS.length + 2) {
+      bg.innerHTML = `<option value="">主题默认</option>${BACKGROUND_PRESETS.map((p) => `<option value="${p.id}">${esc(p.label)}</option>`).join('')}<option value="__image__" hidden>自定义图片</option>`;
+    }
+    const val = backgroundValueOf(currentDoc);
     bg.value = Array.from(bg.options).some((o) => o.value === val) ? val : '';
+  }
+  const setColor = (id, v) => { const el = $(id); if (el && /^#[0-9a-fA-F]{6}$/.test(String(v || ''))) el.value = String(v); };
+  if (t) {
+    setColor('theme-color-primary', t.palette.primary);
+    setColor('theme-color-text', t.palette.text);
+    setColor('theme-color-muted', t.palette.muted);
+    setColor('theme-color-rule', t.palette.rule);
+    const f = t.fonts || { title: t.title_font, body: t.body_font };
+    const zh = (v) => (v && typeof v === 'object' ? v.zh : v) === 'serif' ? 'serif' : 'sans';
+    const en = (v) => (v && typeof v === 'object' ? v.en : v) === 'serif' ? 'serif' : 'sans';
+    const setSel = (id, v) => { const el = $(id); if (el) el.value = v; };
+    setSel('theme-font-title-zh', zh(f.title));
+    setSel('theme-font-title-en', en(f.title));
+    setSel('theme-font-body-zh', zh(f.body));
+    setSel('theme-font-body-en', en(f.body));
   }
   const grid = $('chk-doc-grid');
   if (grid) grid.checked = t ? t.show_grid : false;
+  const vgrid = $('chk-view-grid');
+  if (vgrid) vgrid.checked = grid ? grid.checked : false;
 }
 
 function setTheme(id) {
@@ -3497,24 +5024,196 @@ function setTheme(id) {
   });
 }
 
-function setBackground(value) {
+function setThemePaletteField(kind, color) {
   if (!currentDoc) return;
-  withHistory('设置画布背景', () => {
-    setDocBackground(currentDoc, value);
+  withHistory('调整主题配色', () => {
+    setThemePalette(currentDoc, { [kind]: color });
     applyDocTheme(currentDoc);
+    syncDocThemePanel();
+    renderSlides();
     setDirty(true);
   });
 }
 
+function setThemeFontField() {
+  if (!currentDoc) return;
+  const v = (id) => $(id)?.value === 'serif' ? 'serif' : 'sans';
+  withHistory('调整主题字体', () => {
+    setThemeFonts(currentDoc, {
+      title: { zh: v('theme-font-title-zh'), en: v('theme-font-title-en') },
+      body: { zh: v('theme-font-body-zh'), en: v('theme-font-body-en') },
+    });
+    applyDocTheme(currentDoc);
+    syncDocThemePanel();
+    renderSlides();
+    setDirty(true);
+  });
+}
+
+function resetThemeDefaults() {
+  if (!currentDoc) return;
+  withHistory('恢复主题默认', () => {
+    resetDocTheme(currentDoc);
+    applyDocTheme(currentDoc);
+    syncDocThemePanel();
+    renderSlides();
+    setDirty(true);
+    setStatus('已恢复当前主题默认（未保存）', 'ok');
+  });
+}
+
+function setBackground(value) {
+  if (!currentDoc) return;
+  withHistory('设置画布背景', () => {
+    if (!value) setDocBackground(currentDoc, '');
+    else if (value.startsWith('#')) setDocBackground(currentDoc, value);
+    else {
+      const p = BACKGROUND_PRESETS.find((x) => x.id === value);
+      if (p) {
+        const { id: _id, label: _label, ...spec } = p;
+        setDocBackground(currentDoc, spec);
+      }
+    }
+    applyDocTheme(currentDoc);
+    syncDocThemePanel();
+    setDirty(true);
+  });
+}
+
+function applyBackgroundImage() {
+  if (!currentDoc) return;
+  const src = ($('doc-bg-image-url')?.value || '').trim();
+  if (!src) { setStatus('请输入背景图片 URL', 'fail'); return; }
+  withHistory('设置图片背景', () => {
+    setDocBackground(currentDoc, { type: 'image', src, color: '#FFFFFF' });
+    applyDocTheme(currentDoc);
+    syncDocThemePanel();
+    setDirty(true);
+    setStatus('已设置图片背景（未保存）', 'ok');
+  });
+}
+
+// ---- V5 W4：样式库 / 格式刷 / 隐藏块 / 参考线 ----
+function renderStyleLibrary() {
+  const sel = $('style-lib');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = `<optgroup label="文本样式">${STYLE_PRESETS.filter((p) => p.cat === 'text').map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</optgroup>
+    <optgroup label="形状样式">${STYLE_PRESETS.filter((p) => p.cat === 'shape').map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</optgroup>`;
+  if (prev && presetById(prev)) sel.value = prev;
+}
+
+function applyStyleFromLibrary() {
+  if (!currentDoc) return false;
+  const id = $('style-lib')?.value;
+  const blocks = selectedBlocksList();
+  if (!id || !blocks.length) { setStatus('请先选中块并选择样式', 'muted'); return false; }
+  let hit = 0;
+  withHistory('应用样式', () => {
+    for (const b of blocks) if (applyPresetToBlock(b, id)) hit++;
+    canvas.render();
+    setDirty(true);
+  });
+  if (hit) setStatus(`已应用样式到 ${hit} 个块（未保存）`, 'ok');
+  else setStatus('当前选中块类型不适用该样式', 'fail');
+  return hit > 0;
+}
+
+function setStyleAsDefault() {
+  if (!currentDoc) return false;
+  const id = $('style-lib')?.value;
+  const p = presetById(id);
+  if (!p) return false;
+  withHistory('设为默认样式', () => {
+    setDefaultStyle(currentDoc, id);
+    setDirty(true);
+  });
+  setStatus(`已设为新增${p.cat === 'shape' ? '形状' : '文本'}块的默认样式`, 'ok');
+  return true;
+}
+
+function copyFormat() {
+  const blocks = selectedBlocksList();
+  if (blocks.length !== 1) { setStatus('请先选中一个块复制格式', 'muted'); return false; }
+  formatClip = snapshotStyle(blocks[0]);
+  setStatus(`已复制${blocks[0].type}块格式（Ctrl+Shift+V 应用）`, 'ok');
+  return true;
+}
+
+function pasteFormat() {
+  const blocks = selectedBlocksList();
+  if (!formatClip || !blocks.length) { setStatus('请先复制格式并选中目标块', 'muted'); return false; }
+  let hit = 0;
+  withHistory('粘贴格式', () => {
+    for (const b of blocks) if (applyStyleSnapshot(b, formatClip)) hit++;
+    canvas.render();
+    setDirty(true);
+  });
+  setStatus(hit ? `已应用格式到 ${hit} 个块（未保存）` : '目标块类型与已复制格式不一致', hit ? 'ok' : 'fail');
+  return hit > 0;
+}
+
+function hideSelectedBlocks() {
+  const blocks = selectedBlocksList();
+  if (!blocks.length) { setStatus('请先选中要隐藏的块', 'muted'); return false; }
+  withHistory('隐藏所选块', () => {
+    for (const b of blocks) b.hidden = true;
+    editor.clearSelection?.();
+    canvas.render();
+    setDirty(true);
+  });
+  setStatus(`已隐藏 ${blocks.length} 个块（不渲染/不导出，可在视图→显示全部恢复）`, 'ok');
+  return true;
+}
+
+function showAllBlocks() {
+  if (!currentDoc) return false;
+  const s = canvas.currentSlide();
+  if (!s) return false;
+  let n = 0;
+  withHistory('显示全部隐藏块', () => {
+    for (const b of s.blocks || []) {
+      if (b.hidden === true) { delete b.hidden; n++; }
+    }
+    canvas.render();
+    setDirty(true);
+  });
+  setStatus(n ? `已恢复 ${n} 个隐藏块` : '当前页没有隐藏块', 'muted');
+  return n > 0;
+}
+
+function addGuideAtCenter(axis) {
+  if (!currentDoc) return false;
+  guides?.add(axis, 0.5);
+  return true;
+}
+
+function clearGuides() {
+  if (!currentDoc) return false;
+  const arr = currentDoc.layout?.guides;
+  if (!Array.isArray(arr) || !arr.length) { setStatus('当前文档没有参考线', 'muted'); return false; }
+  withHistory('清空参考线', () => {
+    currentDoc.layout.guides = [];
+    guides?.render();
+    canvas.render();
+    setDirty(true);
+  });
+  return true;
+}
+
 function setGrid(show) {
   if (!currentDoc) return;
+  const on = !!show;
   withHistory('切换画布网格', () => {
     if (!currentDoc.layout) currentDoc.layout = {};
     if (!currentDoc.layout.canvas) currentDoc.layout.canvas = {};
-    currentDoc.layout.canvas.show_grid = !!show;
+    currentDoc.layout.canvas.show_grid = on;
     applyDocTheme(currentDoc);
     setDirty(true);
   });
+  const g = $('chk-doc-grid'); if (g) g.checked = on;
+  const v = $('chk-view-grid'); if (v) v.checked = on;
+  setStatus(on ? '已显示网格（仅编辑态，不导出）' : '已隐藏网格', 'muted');
 }
 
 function renderEmptyPlaceholder() {
@@ -3566,7 +5265,13 @@ function openTemplate(id) {
 if ($('template-cards')) {
   $('template-cards').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-template]');
-    if (btn && !btn.disabled) openTemplate(btn.dataset.template);
+    if (!btn || btn.disabled) return;
+    if (btn.dataset.template === 'a4') {
+      createTabForDoc(makeBlankDocument('未命名', 'print-a4'), '', '');
+      setStatus('已新建 A4 纵向文档（未保存）', 'ok');
+      return;
+    }
+    openTemplate(btn.dataset.template);
   });
 }
 if ($('theme-cards')) {
@@ -3577,6 +5282,27 @@ if ($('theme-cards')) {
 }
 $('doc-bg-select')?.addEventListener('change', (e) => setBackground(e.target.value));
 $('chk-doc-grid')?.addEventListener('change', (e) => setGrid(e.target.checked));
+$('btn-theme-reset')?.addEventListener('click', resetThemeDefaults);
+for (const [id, field] of [['theme-color-primary', 'primary'], ['theme-color-text', 'text'], ['theme-color-muted', 'muted'], ['theme-color-rule', 'rule']]) {
+  $(id)?.addEventListener('change', (e) => setThemePaletteField(field, e.target.value));
+}
+for (const id of ['theme-font-title-zh', 'theme-font-title-en', 'theme-font-body-zh', 'theme-font-body-en']) {
+  $(id)?.addEventListener('change', setThemeFontField);
+}
+$('btn-doc-bg-image')?.addEventListener('click', applyBackgroundImage);
+$('btn-style-apply')?.addEventListener('click', applyStyleFromLibrary);
+$('btn-style-default')?.addEventListener('click', setStyleAsDefault);
+$('btn-format-copy')?.addEventListener('click', copyFormat);
+$('btn-format-paste')?.addEventListener('click', pasteFormat);
+$('btn-hide-block')?.addEventListener('click', hideSelectedBlocks);
+$('btn-show-all')?.addEventListener('click', showAllBlocks);
+$('btn-guide-v')?.addEventListener('click', () => { if (addGuideAtCenter('v')) setStatus('已添加垂直参考线（未保存）', 'ok'); });
+$('btn-guide-h')?.addEventListener('click', () => { if (addGuideAtCenter('h')) setStatus('已添加水平参考线（未保存）', 'ok'); });
+$('btn-guides-clear')?.addEventListener('click', clearGuides);
+$('ruler-unit')?.addEventListener('change', (e) => {
+  rulers?.setUnit?.(e.target.value);
+  patchState({ rulerUnit: e.target.value });
+});
 $('btn-replay-onboard')?.addEventListener('click', () => showOnboard(0));
 $('ob-skip')?.addEventListener('click', closeOnboard);
 $('ob-next')?.addEventListener('click', nextOnboard);
@@ -3602,10 +5328,160 @@ canvas.slide.addEventListener('click', (e) => {
   });
 });
 
+// ================= U6：命令面板 / 标尺与网格 / 草稿恢复 =================
+const palette = initCommandPalette({
+  getDoc: () => currentDoc,
+  getSlideIndex: () => (currentDoc ? canvas.getPageIndex() : 0),
+  gotoSlide: (i) => { if (currentDoc) canvas.goto(i); },
+  selectBlock: (id) => { if (currentDoc) editor.selectBlock(id); },
+  setPane: (name) => window.__shell?.setPane?.(name),
+  getScripts: () => Object.keys(currentDoc?.extras || {}).filter((n) => n.startsWith('scripts/') && n.endsWith('.py')).sort(),
+  openScript: (name) => scripts.openScript(name, { expand: true }),
+  getTemplates: () => TEMPLATES,
+  openTemplate: (id) => openTemplate(id),
+});
+window.__hbPalette = palette;
+try { window.__shell?.attachPalette?.(palette); } catch (_) { /* 外壳尚未就绪 */ }
+
+// V5 W4：查找替换（Ctrl+F / Ctrl+H）
+findReplace = initFindReplace({
+  getDoc: () => currentDoc,
+  getCurrentIndex: () => canvas.getPageIndex(),
+  gotoSlide: (i) => { if (currentDoc) canvas.goto(i); },
+  selectBlock: (id) => { if (currentDoc) editor.selectBlock(id); },
+  commit: (label, fn) => {
+    if (!currentDoc) return;
+    withHistory(label, () => {
+      fn();
+      canvas.render();
+      renderSlides();
+      renderOutline();
+      renderTree();
+      setDirty(true);
+    });
+  },
+});
+window.__hbFindReplace = findReplace;
+
+// 标尺开关（显隐落 app_state.json；仅编辑态可见，不导出）
+const chkRulers = $('chk-rulers');
+if (chkRulers) {
+  chkRulers.addEventListener('change', () => {
+    const on = chkRulers.checked;
+    rulers.setVisible(on);
+    patchState({ showRulers: on });
+    setStatus(on ? '已显示标尺（仅编辑态，不导出）' : '已隐藏标尺', 'muted');
+  });
+}
+$('chk-view-grid')?.addEventListener('change', (e) => setGrid(e.target.checked));
+
+// 草稿恢复：每 60 秒对未保存标签写 recover/<doc_id>.hb；正常保存 / 关闭时清除
+const RECOVER_INTERVAL_MS = 60000;
+let recoverBusy = false;
+const recoverHandled = new Set();
+
+function cloneDocForRecover(doc) {
+  if (!doc) return null;
+  try { return JSON.parse(JSON.stringify(doc)); } catch (_) { return null; }
+}
+
+async function recoverTick() {
+  if (recoverBusy) return 0;
+  const st = getState() || {};
+  if (st.autoRecover === false) return 0;
+  const targets = [];
+  for (const tab of docTabs) {
+    const active = tab.id === activeTabId;
+    const isDirty = active ? dirty : !!tab.dirty;
+    const doc = active ? currentDoc : tab.doc;
+    if (!isDirty || !doc?.manifest?.doc_id) continue;
+    const copy = cloneDocForRecover(doc);
+    if (copy) targets.push({ docId: doc.manifest.doc_id, doc: copy, path: tab.path || '' });
+  }
+  if (!targets.length) return 0;
+  recoverBusy = true;
+  let saved = 0;
+  try {
+    for (const t of targets) {
+      try {
+        const r = await invoke('recover_save', { docId: t.docId, document: t.doc, path: t.path });
+        if (r?.ok !== false) saved++;
+      } catch (_) { /* 单份草稿失败不影响其他标签 */ }
+    }
+  } finally { recoverBusy = false; }
+  return saved;
+}
+
+function fmtRecoverTime(iso) {
+  const t = Date.parse(iso || '');
+  if (!t) return '';
+  const d = new Date(t);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+async function checkRecoverDrafts() {
+  let list = [];
+  try { list = await invoke('recover_list'); } catch (_) { list = []; }
+  if (!Array.isArray(list)) return 0;
+  const pending = list.filter((x) => x && x.doc_id && !recoverHandled.has(x.doc_id));
+  if (!pending.length) { removeBanner('recover-draft'); return 0; }
+  const first = pending[0];
+  const more = pending.length > 1 ? `等 ${pending.length} 份` : '';
+  showBanner({
+    id: 'recover-draft', type: 'wait',
+    text: `检测到未保存的恢复草稿：${first.title || first.doc_id}${more}${first.updated_at ? `（${fmtRecoverTime(first.updated_at)}）` : ''}`,
+    actions: [
+      { label: '恢复', primary: true, onClick: () => recoverDraft(first) },
+      { label: '丢弃', onClick: () => discardDraft(first) },
+    ],
+  });
+  return pending.length;
+}
+
+async function recoverDraft(entry) {
+  if (!entry?.doc_id) return false;
+  removeBanner('recover-draft');
+  recoverHandled.add(entry.doc_id);
+  try {
+    const r = await invoke('recover_load', { docId: entry.doc_id });
+    if (!r?.ok || !r.document) {
+      setStatus(`恢复失败：${r?.error || '未知'}`, 'fail');
+      toast('恢复草稿失败', { type: 'fail' });
+      return false;
+    }
+    createTabForDoc(r.document, entry.path || '', '恢复');
+    setDirty(true);
+    renderDocTabs();
+    setStatus('已从恢复草稿载入（未保存）', 'ok');
+    toast('已恢复草稿', { type: 'ok' });
+    checkRecoverDrafts();
+    return true;
+  } catch (e) {
+    setStatus(`恢复异常：${e}`, 'fail');
+    return false;
+  }
+}
+
+async function discardDraft(entry) {
+  if (!entry?.doc_id) return false;
+  removeBanner('recover-draft');
+  recoverHandled.add(entry.doc_id);
+  try { await invoke('recover_discard', { docId: entry.doc_id }); } catch (_) {}
+  setStatus('已丢弃恢复草稿', 'muted');
+  checkRecoverDrafts();
+  return true;
+}
+
+window.setInterval(() => { recoverTick(); }, RECOVER_INTERVAL_MS);
+
 // ---- 调试 / 无头断言入口 ----
 window.__hb = {
   getDoc: () => currentDoc,
   getDataView: () => currentDataView,
+  renderHistory,
+  placeImageAsset,
+  buildPptxModel: (opts) => buildPptxModel(currentDoc, currentDataView, opts),
   get history() { return history; },
   editor,
   canvas,
@@ -3664,6 +5540,105 @@ window.__hb = {
   renderThemeCards,
   showOnboard,
   closeOnboard,
+  // U6：命令面板 / 标尺 / 草稿恢复 / 反馈
+  palette,
+  rulers,
+  recoverTick,
+  checkRecoverDrafts,
+  recoverDraft,
+  discardDraft,
+  showSaveErrorBanner,
+  updateSrStatus,
+  setStatus,
+  // U7a：文献窗格 / 引用
+  refsPane,
+  insertCitation: insertCitationIntoText,
+  lastTextBlock,
+  // V5 W1：母版/版式/占位符
+  layouts: {
+    model: () => modelOf(currentDoc),
+    effectiveBlock: (b) => (currentDoc && canvas.currentSlide() ? effectiveBlock(b, currentDoc, canvas.currentSlide()) : b),
+    changeLayout,
+    enterMasterView,
+    exitMasterView,
+    selectMasterPh,
+    updateMasterPh,
+    isMasterView: () => masterView,
+    emptyPlaceholders: () => (currentDoc && canvas.currentSlide() ? emptyPlaceholders(currentDoc, canvas.currentSlide()) : []),
+  },
+  // V5 W2：形状/组合/变换/裁剪
+  groupSelected,
+  ungroupSelected,
+  enterGroup,
+  exitGroup,
+  toggleCrop,
+  isGroupEditing: () => groupEditId,
+  isCropping: () => cropModeId,
+  // V5 W4：主题扩展 / 样式库 / 格式刷 / 查找替换 / 参考线 / 隐藏块
+  theme: {
+    resolve: () => (currentDoc ? resolveTheme(currentDoc) : null),
+    palette: (patch) => { if (currentDoc) { withHistory('调整主题配色', () => { setThemePalette(currentDoc, patch); applyDocTheme(currentDoc); syncDocThemePanel(); renderSlides(); setDirty(true); }); } },
+    fonts: (fonts) => { if (currentDoc) { withHistory('调整主题字体', () => { setThemeFonts(currentDoc, fonts); applyDocTheme(currentDoc); syncDocThemePanel(); renderSlides(); setDirty(true); }); } },
+    background: (spec) => { if (currentDoc) { withHistory('设置画布背景', () => { setDocBackground(currentDoc, spec); applyDocTheme(currentDoc); syncDocThemePanel(); renderSlides(); setDirty(true); }); } },
+    reset: resetThemeDefaults,
+  },
+  styleLibrary: {
+    apply: applyStyleFromLibrary,
+    setDefault: setStyleAsDefault,
+    presets: () => STYLE_PRESETS.map((p) => ({ ...p })),
+  },
+  formatPainter: { copy: copyFormat, paste: pasteFormat, hasClip: () => Boolean(formatClip) },
+  findReplace: () => findReplace,
+  guides: {
+    add: addGuideAtCenter,
+    clear: clearGuides,
+    list: () => (currentDoc?.layout?.guides || []).slice(),
+    layer: () => guides?.layer || null,
+  },
+  hideSelectedBlocks,
+  showAllBlocks,
+  // V5 W6：文档形态与导航
+  presenter,
+  browse: { open: openBrowseView, close: closeBrowseView, render: renderBrowseView, el: () => browseEl },
+  slideOps: {
+    pageSize: () => pageSizeOf(currentDoc),
+    isA4: () => isA4(currentDoc),
+    visibleIndexes: () => visibleIndexes(currentDoc?.content?.slides || []),
+    sections: () => sectionsOf(currentDoc?.content?.slides || []),
+    nextVisible: (from, dir) => nextVisible(currentDoc?.content?.slides || [], from, dir, true),
+    toggleHidden: (idx) => toggleSlideHidden(Number(idx)),
+    setHidden: (idx, hidden) => { if (!currentDoc) return false; withHistory('切换隐藏页', () => { setSlideHidden(currentDoc, Number(idx), !!hidden); canvas.render(); renderSlides(); setDirty(true); }); return true; },
+    setSection: (idx, name) => setSlideSectionName(Number(idx), name),
+    setTransition: (idx, patch) => setSlideTransitionProps(Number(idx), patch || {}),
+    cycleTransition: (idx) => cycleSlideTransition(Number(idx)),
+    setBlockAnimations: (blockId, list) => {
+      const s = canvas.currentSlide();
+      const b = s?.blocks.find((x) => x.id === blockId);
+      if (!b) return false;
+      withHistory('设置块动画', () => { setBlockAnimations(b, list); setDirty(true); });
+      return true;
+    },
+    openInNewWindow,
+  },
+  // V5 W5：图表选项 / 表格编辑 / 内嵌数据源
+  refreshChartBlock,
+  addInlineSource,
+  tableEdit: {
+    isEditable: isTableEditable,
+    model: (id) => tableEditModel(findBlockById(currentDoc, id)),
+    setCell: tableSetCell,
+    addRow: tableAddRow,
+    removeRow: tableRemoveRow,
+    addColumn: tableAddColumn,
+    removeColumn: tableRemoveColumn,
+    setReadonly: tableSetReadonly,
+  },
+  // U7b/U7c：导入
+  runImport,
+  onImportKind,
+  onWelcomeImport,
+  closeImportReport,
+  getLastImportReport: () => lastImportReport,
 };
 
 // ---- 初始化：先让首帧绘制，再后台跑探针（避免启动卡顿） ----
@@ -3675,15 +5650,29 @@ syncDataFilePill();
 renderBlockOptions();
 renderSourceWorkbench();
 scripts.init();
+refsPane.init();
 syncDrawerTop();
 updateUndoButtons();
 updateMiniToolbar();
 updateTextControls();
 renderTemplateCards();
 renderThemeCards();
+renderStyleLibrary();
 loadState().then((st) => {
   if (st && st.notesCollapsed && !notesCollapsed) toggleNotesBar(false);
   if (!(st && st.onboardDone)) showOnboard(0);
+  // U6：恢复标尺开关 + V5 W4 标尺单位 + 检查未保存的恢复草稿
+  if (st && st.showRulers) {
+    rulers?.setVisible?.(true);
+    const cr = $('chk-rulers');
+    if (cr) cr.checked = true;
+  }
+  if (st && st.rulerUnit === 'cm') {
+    rulers?.setUnit?.('cm');
+    const ru = $('ruler-unit');
+    if (ru) ru.value = 'cm';
+  }
+  checkRecoverDrafts();
 });
 window.__hbReady = true; // 供无头诊断等待模块初始化完成
 setTimeout(() => {

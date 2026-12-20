@@ -3,7 +3,7 @@
 use crate::model::{
     Document, Canvas, Sources, Annotations, LayoutCfg, Content, Manifest,
     FILE_MANIFEST, FILE_CONTENT, FILE_ANNOTATIONS, FILE_SOURCES, FILE_LAYOUT,
-    FORMAT, FORMAT_VERSION,
+    FILE_REFERENCES, FILE_LAYOUTS, FORMAT, FORMAT_VERSION,
 };
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
@@ -96,7 +96,29 @@ pub fn open(path: &Path) -> Result<Document, DocError> {
     let sources: Sources = from_json(&entries[FILE_SOURCES], FILE_SOURCES)?;
     let layout: LayoutCfg = from_json(&entries[FILE_LAYOUT], FILE_LAYOUT)?;
 
-    // 读取包内其余资源（cache/scripts/assets 等）
+    // U7a：可选 references.json（旧文档/未启用文献库时不存在）
+    let references: Option<serde_json::Value> = match archive.by_name(FILE_REFERENCES) {
+        Ok(mut f) => {
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            Some(from_json(&buf, FILE_REFERENCES)?)
+        }
+        Err(zip::result::ZipError::FileNotFound) => None,
+        Err(e) => return Err(DocError::InvalidPackage(e.to_string())),
+    };
+
+    // V5 W1：可选 layouts.json（旧包无该条目 → None）
+    let layouts: Option<serde_json::Value> = match archive.by_name(FILE_LAYOUTS) {
+        Ok(mut f) => {
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            Some(from_json(&buf, FILE_LAYOUTS)?)
+        }
+        Err(zip::result::ZipError::FileNotFound) => None,
+        Err(e) => return Err(DocError::InvalidPackage(e.to_string())),
+    };
+
+    // 读取包内其余资源（cache/scripts/assets 等；references.json / layouts.json 不落 extras）
     let mut extras = std::collections::BTreeMap::new();
     for i in 0..archive.len() {
         let mut f = archive.by_index(i)?;
@@ -104,7 +126,7 @@ pub fn open(path: &Path) -> Result<Document, DocError> {
             continue;
         }
         let name = f.name().to_string();
-        if JSON_ENTRIES.contains(&name.as_str()) {
+        if JSON_ENTRIES.contains(&name.as_str()) || name == FILE_REFERENCES || name == FILE_LAYOUTS {
             continue;
         }
         let mut buf = Vec::new();
@@ -118,6 +140,8 @@ pub fn open(path: &Path) -> Result<Document, DocError> {
         annotations,
         sources,
         layout,
+        references,
+        layouts,
         extras,
     })
 }
@@ -140,6 +164,17 @@ pub fn to_zip_bytes(doc: &Document) -> Result<Vec<u8>, DocError> {
         zip.write_all(&to_json(&doc.sources, FILE_SOURCES)?)?;
         zip.start_file(FILE_LAYOUT, opts)?;
         zip.write_all(&to_json(&doc.layout, FILE_LAYOUT)?)?;
+
+        // U7a：references.json 原样 JSON 走独立入口（不进 extras）
+        if let Some(references) = &doc.references {
+            zip.start_file(FILE_REFERENCES, opts)?;
+            zip.write_all(&to_json(references, FILE_REFERENCES)?)?;
+        }
+        // V5 W1：layouts.json 原样 JSON 走独立入口（不进 extras）
+        if let Some(layouts) = &doc.layouts {
+            zip.start_file(FILE_LAYOUTS, opts)?;
+            zip.write_all(&to_json(layouts, FILE_LAYOUTS)?)?;
+        }
 
         for (name, bytes) in &doc.extras {
             zip.start_file(name.as_str(), opts)?;
@@ -211,6 +246,8 @@ mod tests {
             rect: Rect { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
             binding: None,
             locked: false,
+            placeholder: None, rotate: 0.0, flip_h: false, flip_v: false,
+            opacity: 1.0, shadow: None, link: None, hidden: false,
             content: json!({ "text": "年度营收概览", "style": "h1" }),
         });
         doc.extras.insert("assets/demo.svg".to_string(), b"<svg/>".to_vec());
@@ -242,6 +279,8 @@ mod tests {
             rect: Rect { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
             binding: None,
             locked: false,
+            placeholder: None, rotate: 0.0, flip_h: false, flip_v: false,
+            opacity: 1.0, shadow: None, link: None, hidden: false,
             content: json!({ "text": "原标题", "style": "h1" }),
         });
         // 拖拽后位置
@@ -258,6 +297,8 @@ mod tests {
             rect: Rect { x: 0.5, y: 0.4, w: 0.3, h: 0.3 },
             binding: None,
             locked: false,
+            placeholder: None, rotate: 0.0, flip_h: false, flip_v: false,
+            opacity: 1.0, shadow: None, link: None, hidden: false,
             content: json!({ "asset": "assets/photo.png" }),
         });
         // 备注
@@ -290,6 +331,8 @@ mod tests {
             rect,
             binding: None,
             locked: false,
+            placeholder: None, rotate: 0.0, flip_h: false, flip_v: false,
+            opacity: 1.0, shadow: None, link: None, hidden: false,
             content,
         };
         doc.layout.header.text = "销售周报 · {title}".to_string();
@@ -377,6 +420,8 @@ mod tests {
                 refresh: String::new(),
             }),
             locked: true,
+            placeholder: None, rotate: 0.0, flip_h: false, flip_v: false,
+            opacity: 1.0, shadow: None, link: None, hidden: false,
             content: json!({ "source_id": "src1", "columns": ["region", "revenue"], "max_rows": 20 }),
         });
         save(&doc, &path).unwrap();
@@ -418,6 +463,8 @@ mod tests {
             rect: Rect { x: 0.05, y: 0.04, w: 0.9, h: 0.1 },
             binding: None,
             locked: false,
+            placeholder: None, rotate: 0.0, flip_h: false, flip_v: false,
+            opacity: 1.0, shadow: None, link: None, hidden: false,
             content: json!({ "text": "旧文档", "style": "h1" }),
         });
         save(&doc, &path).unwrap();
@@ -482,5 +529,125 @@ mod tests {
         create(Canvas::Slide16x9, "A", &path).unwrap();
         assert!(create(Canvas::Slide16x9, "B", &path).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// V5 W1/W2/W3：layouts.json 独立条目 + page_size + 块几何/富文本字段往返，
+    /// 旧包缺失这些可选字段时全部落到缺省值且不会凭空写出。
+    #[test]
+    fn p0_optional_fields_roundtrip() {
+        let path = temp_path("p0fields");
+        let mut doc = create(Canvas::Slide16x9, "P0 测试", &path).unwrap();
+        doc.manifest.page_size = Some(json!({ "id": "slide-16x9", "width_px": 1920, "height_px": 1080 }));
+        doc.layouts = Some(json!({
+            "schema": 1,
+            "masters": [{ "id": "master-default", "name": "默认母版", "background": "#FFFFFF", "placeholders": [] }],
+            "layouts": [{ "id": "layout-content", "name": "标题和内容", "master_id": "master-default", "placeholders": ["ph-title"] }]
+        }));
+        doc.content.slides[0].layout_id = Some("layout-content".to_string());
+        doc.content.slides[0].section = Some("开篇".to_string());
+        doc.content.slides[0].blocks.push(Block {
+            id: "sh1".to_string(),
+            block_type: "shape".to_string(),
+            layer: Layer::Layout,
+            rect: Rect { x: 0.1, y: 0.1, w: 0.2, h: 0.2 },
+            binding: None, locked: false,
+            placeholder: None, rotate: 30.0, flip_h: true, flip_v: false,
+            opacity: 0.8, shadow: Some("soft".to_string()),
+            link: Some(json!({ "type": "url", "target": "https://example.com" })), hidden: false,
+            content: json!({
+                "shape": "roundRect", "fill": "#B4372A", "stroke": { "color": "#FFFFFF", "width": 2 },
+                "text": { "text": "重点", "runs": [{ "t": "重", "m": { "b": true } }, { "t": "点" }] }
+            }),
+        });
+        doc.touch();
+        save(&doc, &path).unwrap();
+
+        let layouts_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_LAYOUTS)).unwrap();
+        assert_eq!(layouts_raw["layouts"][0]["id"], "layout-content");
+        let manifest_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_MANIFEST)).unwrap();
+        assert_eq!(manifest_raw["page_size"]["width_px"], 1920);
+        let content_raw: serde_json::Value = serde_json::from_slice(&zip_entry(&path, FILE_CONTENT)).unwrap();
+        let blk = &content_raw["slides"][0]["blocks"][0];
+        assert_eq!(blk["rotate"], 30.0);
+        assert_eq!(blk["flip_h"], true);
+        assert_eq!(blk["opacity"], 0.8);
+        assert_eq!(blk["content"]["text"]["runs"][0]["m"]["b"], true);
+        assert_eq!(content_raw["slides"][0]["layout_id"], "layout-content");
+
+        let loaded = open(&path).unwrap();
+        assert_eq!(loaded, doc, "P0 可选字段应完整往返");
+        assert!(!loaded.extras.contains_key(FILE_LAYOUTS));
+        let _ = std::fs::remove_file(&path);
+
+        // 旧包：没有 layouts/page_size/几何字段 → 缺省，不写出
+        let path2 = temp_path("p0legacy");
+        let old = create(Canvas::Slide16x9, "旧包", &path2).unwrap();
+        assert!(old.layouts.is_none() && old.manifest.page_size.is_none());
+        assert_eq!(old.content.slides[0].blocks.len(), 0);
+        save(&old, &path2).unwrap();
+        let f = File::open(&path2).unwrap();
+        let mut za = ZipArchive::new(f).unwrap();
+        assert!(za.by_name(FILE_LAYOUTS).is_err());
+        drop(za);
+        let loaded2 = open(&path2).unwrap();
+        assert!(loaded2.layouts.is_none());
+        assert_eq!(loaded2.manifest.page_size, None);
+        let _ = std::fs::remove_file(&path2);
+    }
+
+    /// U7a：references.json 往返保留原字段；无 references 的文档不写出该条目且可正常读取。
+    #[test]
+    fn references_roundtrip_preserves_raw_json() {
+        let path = temp_path("refs");
+        let mut doc = create(Canvas::Slide16x9, "文献测试", &path).unwrap();
+        doc.references = Some(json!({
+            "schema": "huoban-refs-1",
+            "style": "gb-t-7714-2015-numeric",
+            "source": { "kind": "zotero-bbt-json", "path": "D:/Zotero/bbt/refs.json", "synced_at": "2026-12-18T10:00:00+08:00" },
+            "items": [
+                {
+                    "id": "smith2020kras",
+                    "citation-key": "smith2020kras",
+                    "type": "article-journal",
+                    "title": "KRAS G12C inhibition in non-small cell lung cancer",
+                    "author": [{ "family": "Smith", "given": "John" }],
+                    "issued": { "date-parts": [[2020, 5]] },
+                    "container-title": "Journal of Thoracic Oncology",
+                    "volume": "15", "issue": "5", "page": "712-724",
+                    "DOI": "10.1016/j.jtho.2020.01.001",
+                    "custom-extra": { "nested": [1, 2, 3] }
+                },
+                { "id": "roe2021", "type": "book", "title": "Example Book" }
+            ]
+        }));
+        doc.touch();
+        save(&doc, &path).unwrap();
+
+        // 包内确为独立条目 references.json，且不混入 extras
+        let loaded = open(&path).unwrap();
+        let refs = loaded.references.as_ref().expect("references 应读回");
+        assert_eq!(refs["items"].as_array().unwrap().len(), 2);
+        assert_eq!(refs["items"][0]["custom-extra"]["nested"][2], 3);
+        assert_eq!(refs["source"]["synced_at"], "2026-12-18T10:00:00+08:00");
+        assert!(!loaded.extras.contains_key(FILE_REFERENCES));
+
+        // zip 中确含 references.json；无 references 的文档不写出
+        let f = File::open(&path).unwrap();
+        let mut za = ZipArchive::new(f).unwrap();
+        assert!(za.by_name(FILE_REFERENCES).is_ok());
+        drop(za);
+        let path2 = temp_path("norefs");
+        let doc2 = create(Canvas::Slide16x9, "无文献", &path2).unwrap();
+        assert!(doc2.references.is_none());
+        let f2 = File::open(&path2).unwrap();
+        let mut za2 = ZipArchive::new(f2).unwrap();
+        assert!(za2.by_name(FILE_REFERENCES).is_err());
+        let _ = za2.by_name("manifest.json").map(|mut m| {
+            let mut raw = String::new();
+            m.read_to_string(&mut raw).unwrap();
+            assert!(raw.find("references").is_none(), "缺省不应写出 references 字段: {raw}");
+        });
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&path2);
     }
 }

@@ -102,17 +102,30 @@ def _rect_emu(rect) -> tuple:
     return x, y, cx, cy
 
 
-def _xfrm(rect) -> str:
+def _xfrm(rect, blk=None) -> str:
     x, y, cx, cy = _rect_emu(rect)
-    return f'<a:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
+    attrs = ""
+    if blk:
+        try:
+            rot = int(round(float(blk.get("rotate") or 0) * 60000)) % 21600000
+            if rot:
+                attrs += f' rot="{rot}"'
+        except (TypeError, ValueError):
+            pass
+        if blk.get("flip_h"):
+            attrs += ' flipH="1"'
+        if blk.get("flip_v"):
+            attrs += ' flipV="1"'
+    return f'<a:xfrm{attrs}><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm>'
 
 
 def _rels_xml(items) -> str:
-    """items: [(id, type, target)]"""
-    body = "".join(
-        f'<Relationship Id="{rid}" Type="{rtype}" Target="{_attr(target)}"/>'
-        for rid, rtype, target in items
-    )
+    """items: [(id, type, target)] 或 [(id, type, target, 'External')]"""
+    body = ""
+    for item in items:
+        rid, rtype, target = item[0], item[1], item[2]
+        mode = ' TargetMode="External"' if len(item) > 3 and item[3] == "External" else ""
+        body += f'<Relationship Id="{rid}" Type="{rtype}" Target="{_attr(target)}"{mode}/>'
     return f'{XML_HEAD}<Relationships xmlns="{NS_REL}">{body}</Relationships>'
 
 
@@ -130,6 +143,16 @@ def _run_xml(run) -> str:
         attrs.append('b="1"')
     if run.get("italic"):
         attrs.append('i="1"')
+    if run.get("underline"):
+        attrs.append('u="sng"')
+    if run.get("strike"):
+        attrs.append('strike="sngStrike"')
+    # U7a：上标（引用标记 [n]）用 OOXML baseline 属性（30000 = 上标）
+    if run.get("baseline"):
+        try:
+            attrs.append(f'baseline="{int(run["baseline"])}"')
+        except (TypeError, ValueError):
+            pass
     attrs.append('dirty="0"')
     color = _hex_color(run.get("color"), "24292F")
     font = _attr(run.get("font") or DEFAULT_FONT)
@@ -137,8 +160,19 @@ def _run_xml(run) -> str:
         f'<a:r><a:rPr {" ".join(attrs)}>'
         f'<a:solidFill><a:srgbClr val="{color}"/></a:solidFill>'
         f'<a:latin typeface="{font}"/><a:ea typeface="{font}"/><a:cs typeface="{font}"/>'
+        f'{_hlink_xml(run)}'
         f'</a:rPr><a:t xml:space="preserve">{_esc(run.get("text", ""))}</a:t></a:r>'
     )
+
+
+def _hlink_xml(run) -> str:
+    """W3：run 级链接 → a:hlinkClick（外部 URL 由 write_pptx 预分配 rIdL*）。"""
+    rid = run.get("_rid")
+    if not rid:
+        return ""
+    if run.get("link", {}).get("type") == "slide":
+        return f'<a:hlinkClick r:id="{rid}" action="ppaction://hlinksldjump"/>'
+    return f'<a:hlinkClick r:id="{rid}"/>'
 
 
 def _para_xml(para) -> str:
@@ -165,7 +199,7 @@ def _text_shape_xml(sid, blk, name) -> str:
     body = "".join(_para_xml(p) for p in paras) or '<a:p><a:endParaRPr lang="zh-CN" dirty="0"/></a:p>'
     return (
         f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="{_attr(name)}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
-        f'<p:spPr>{_xfrm(blk.get("rect"))}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
         f'<a:noFill/><a:ln><a:noFill/></a:ln></p:spPr>'
         f'<p:txBody><a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" '
         f'anchor="{anchor}" rtlCol="0"><a:noAutofit/></a:bodyPr><a:lstStyle/>{body}</p:txBody></p:sp>'
@@ -176,18 +210,66 @@ def _rect_shape_xml(sid, blk, name) -> str:
     fill = _hex_color(blk.get("fill"), "D0D7DE")
     return (
         f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="{_attr(name)}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
-        f'<p:spPr>{_xfrm(blk.get("rect"))}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
+        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
         f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr></p:sp>'
+    )
+
+
+_SHAPE_PREST = {
+    "rect": "rect", "roundRect": "roundRect", "ellipse": "ellipse",
+    "line": "line", "arrow": "rightArrow", "chevron": "chevron",
+}
+
+
+def _shape_xml(sid, blk, name) -> str:
+    """W2：形状块 → p:sp 预设几何（fill/stroke/框内文字）。"""
+    kind = _SHAPE_PREST.get(blk.get("shape") or "rect", "rect")
+    fill = _hex_color(blk.get("fill"), "E5E7EB")
+    stroke = blk.get("stroke") or {}
+    line = (f'<a:ln w="{max(1, int(float(stroke.get("width") or 2) * 12700))}">'
+            f'<a:solidFill><a:srgbClr val="{_hex_color(stroke.get("color"), "8B949E")}"/></a:solidFill></a:ln>') if stroke.get("color") else '<a:ln><a:noFill/></a:ln>'
+    paras = blk.get("paragraphs") or []
+    body = ""
+    if paras:
+        parts = "".join(_para_xml(p) for p in paras)
+        body = (f'<p:txBody><a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" '
+                f'anchor="ctr"><a:noAutofit/></a:bodyPr><a:lstStyle/>{parts}</p:txBody>')
+    return (
+        f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="{_attr(name)}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}<a:prstGeom prst="{kind}"><a:avLst/></a:prstGeom>'
+        f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>{line}</p:spPr>{body}</p:sp>'
+    )
+
+
+def _group_xml(sid, blk, name, children_xml: str) -> str:
+    """W2：组合 → p:grpSp；子块使用页面绝对坐标，chOff/chExt 与组 xfrm 一致。"""
+    x, y, cx, cy = _rect_emu(blk.get("rect"))
+    return (
+        f'<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{sid}" name="{_attr(name)}"/>'
+        f'<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+        f'<p:grpSpPr>{_xfrm(blk.get("rect"), blk)}'
+        f'<a:chOff x="{x}" y="{y}"/><a:chExt cx="{cx}" cy="{cy}"/></p:grpSpPr>'
+        f'{children_xml}</p:grpSp>'
     )
 
 
 def _pic_xml(sid, blk, rid, name) -> str:
     descr = _attr(blk.get("alt") or "")
+    crop = blk.get("crop") or {}
+    src = ""
+    if any(float(crop.get(k) or 0) > 0 for k in ("l", "t", "r", "b")):
+        vals = []
+        for k in ("l", "t", "r", "b"):
+            try:
+                vals.append(f'{k}="{int(round(float(crop.get(k) or 0) * 100000))}"')
+            except (TypeError, ValueError):
+                vals.append(f'{k}="0"')
+        src = f'<a:srcRect {" ".join(vals)}/>'
     return (
         f'<p:pic><p:nvPicPr><p:cNvPr id="{sid}" name="{_attr(name)}" descr="{descr}"/>'
         f'<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
-        f'<p:blipFill><a:blip r:embed="{rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
-        f'<p:spPr>{_xfrm(blk.get("rect"))}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+        f'<p:blipFill><a:blip r:embed="{rid}"/>{src}<a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
     )
 
 
@@ -508,13 +590,45 @@ def write_pptx(path, model: dict) -> dict:
     used_exts = set()
 
     for si, slide in enumerate(slides_in, start=1):
+        # W3：run 级链接先分配关系 Id（rIdL*，不与图片/备注的 rIdN 冲突）
+        link_rels = []
+        link_rids = {}
+        for blk in slide.get("blocks") or []:
+            for para in blk.get("paragraphs") or []:
+                for r in para.get("runs") or []:
+                    link = r.get("link") or {}
+                    link_target = link.get("target")
+                    if not link_target:
+                        continue
+                    key = (link.get("type") or "url", str(link_target))
+                    if key not in link_rids:
+                        rid = f"rIdL{len(link_rids) + 1}"
+                        link_rids[key] = rid
+                        if link.get("type") == "slide":
+                            try:
+                                page = max(1, int(link_target))
+                            except (TypeError, ValueError):
+                                page = 1
+                            link_rels.append((rid, REL_SLIDE, f"../slides/slide{page}.xml"))
+                        else:
+                            link_rels.append((rid, REL + "/hyperlink", str(link_target), "External"))
+                    r["_rid"] = link_rids[key]
         shapes = []
         img_rels = []      # [(rid, media_part)]
         part_to_rid = {}
         sid = 2
-        for blk in slide.get("blocks") or []:
+
+        def emit(blk, name):
+            """递归发射一个版面块（组块内子块沿用页面绝对坐标）。"""
+            nonlocal sid
             kind = blk.get("kind") or "text"
-            if kind == "image" and blk.get("data"):
+            my_sid = sid
+            sid += 1
+            if kind == "group":
+                inner = "".join(emit(child, f"{name}-{i + 1}")
+                                for i, child in enumerate(blk.get("children") or []))
+                shapes.append(_group_xml(my_sid, blk, name, inner))
+            elif kind == "image" and blk.get("data"):
                 part = add_media(blk["data"], blk.get("ext") or "png")
                 if part not in part_to_rid:
                     rid = f"rId{2 + len(img_rels)}"
@@ -522,20 +636,27 @@ def write_pptx(path, model: dict) -> dict:
                     img_rels.append((rid, part))
                 rid = part_to_rid[part]
                 used_exts.add(part.rsplit(".", 1)[-1])
-                shapes.append(_pic_xml(sid, blk, rid, f"Picture {sid - 1}"))
+                shapes.append(_pic_xml(my_sid, blk, rid, name))
+            elif kind == "shape":
+                shapes.append(_shape_xml(my_sid, blk, name))
             elif kind == "rect":
-                shapes.append(_rect_shape_xml(sid, blk, f"Divider {sid - 1}"))
+                shapes.append(_rect_shape_xml(my_sid, blk, name))
             elif kind == "table":
-                tbl_xml = _table_xml(sid, blk, f"Table {sid - 1}")
+                tbl_xml = _table_xml(my_sid, blk, name)
                 if tbl_xml:
                     shapes.append(tbl_xml)
             else:
-                shapes.append(_text_shape_xml(sid, blk, f"TextBox {sid - 1}"))
-            sid += 1
+                shapes.append(_text_shape_xml(my_sid, blk, name))
+
+        for blk in slide.get("blocks") or []:
+            kind = blk.get("kind") or "text"
+            emit(blk, {"image": "Picture", "shape": "Shape", "rect": "Divider",
+                       "table": "Table", "group": "Group"}.get(kind, "TextBox") + f" {sid - 1}")
 
         rels = [("rId1", REL_SLIDE_LAYOUT, "../slideLayouts/slideLayout1.xml")]
         for rid, part in img_rels:
             rels.append((rid, REL_IMAGE, f"../media/{part}"))
+        rels.extend(link_rels)
 
         notes = str(slide.get("notes") or "").strip()
         if notes:

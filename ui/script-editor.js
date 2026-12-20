@@ -97,15 +97,52 @@ export function createScriptPanel(hooks = {}) {
   }
   function countLines(text) { return String(text ?? '').split('\n').length; }
 
-  // ---- 折叠 ----
+  // ---- 浮窗显隐（保留 collapsed 语义：true=隐藏） ----
   function setCollapsed(v) {
     collapsed = !!v;
     drawer?.classList.toggle('collapsed', collapsed);
+    const mask = $('sd-mask');
+    if (mask) mask.hidden = collapsed;
     if (handle) handle.title = collapsed ? '展开脚本编辑器' : '收起脚本编辑器';
     const icon = $('script-handle-icon');
     if (icon) icon.textContent = collapsed ? '‹' : '›';
+    if (!collapsed && drawer) {
+      // 每次打开重新居中，避免上次拖动位置偏出屏幕
+      drawer.style.left = '50%';
+      drawer.style.top = '18vh';
+      drawer.style.transform = 'translateX(-50%)';
+    }
   }
   function toggle() { setCollapsed(!collapsed); }
+
+  // ---- 浮窗拖动（标题栏） ----
+  function initDrag() {
+    const head = $('sd-head');
+    if (!head || !drawer) return;
+    let dragging = false, dx = 0, dy = 0;
+    head.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return; // 关闭/快捷键按钮不触发拖动
+      const r = drawer.getBoundingClientRect();
+      dragging = true;
+      dx = e.clientX - r.left;
+      dy = e.clientY - r.top;
+      drawer.style.transform = 'none';
+      drawer.style.left = `${r.left}px`;
+      drawer.style.top = `${r.top}px`;
+      head.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+    });
+    head.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const maxX = Math.max(0, window.innerWidth - drawer.offsetWidth);
+      const maxY = Math.max(0, window.innerHeight - drawer.offsetHeight);
+      drawer.style.left = `${Math.min(maxX, Math.max(0, e.clientX - dx))}px`;
+      drawer.style.top = `${Math.min(maxY, Math.max(0, e.clientY - dy))}px`;
+    });
+    const stop = () => { dragging = false; };
+    head.addEventListener('pointerup', stop);
+    head.addEventListener('pointercancel', stop);
+  }
 
   // ---- 编辑器展示 ----
   function setEditorStatus(text, cls = 'muted') {
@@ -451,6 +488,9 @@ export function createScriptPanel(hooks = {}) {
     refreshScriptSelectors('');
 
     handle?.addEventListener('click', toggle);
+    initDrag();
+    $('btn-script-close')?.addEventListener('click', () => setCollapsed(true));
+    $('sd-mask')?.addEventListener('click', () => setCollapsed(true));
     $('btn-script-save')?.addEventListener('click', () => {
       if (!current) { setEditorStatus('未打开脚本', 'fail'); return; }
       saveScript();
@@ -506,6 +546,7 @@ export function createScriptPanel(hooks = {}) {
       if (hl) { hl.scrollTop = ta.scrollTop; hl.scrollLeft = ta.scrollLeft; }
     });
     ta?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); setCollapsed(true); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         e.stopPropagation();

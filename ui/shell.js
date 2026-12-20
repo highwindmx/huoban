@@ -4,6 +4,8 @@
 
 import { loadState, patchState, flushStateNow, loadRecent, removeRecent, onRecentChange, getRecent } from './store.js';
 import { initRibbonCustom } from './ribbon.js';
+import { initShortcuts, openShortcuts, closeShortcuts, isShortcutsOpen } from './shortcuts.js';
+import { toast } from './feedback.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -19,6 +21,8 @@ const CMD_TARGET = {
   present: 'btn-present',
   'add-text': 'btn-add-text',
   'add-image': 'btn-add-image',
+  'add-shape': 'btn-add-shape',
+  'master-view': 'btn-master-view',
   'import-image': 'btn-import-image',
   'add-slide': 'btn-add-slide',
   'add-header': 'btn-add-header',
@@ -52,6 +56,13 @@ function runCommand(cmd, sourceEl) {
   if (cmd === 'pane-data') { setPane('data'); return; }
   if (cmd === 'pane-annot') { setPane('annot'); return; }
   if (cmd === 'pane-script') { setPane('script'); return; }
+  if (cmd === 'pane-refs') { setPane('refs'); return; }
+  if (cmd === 'pane-structure') { setPane('structure'); return; }
+  if (cmd === 'pane-history') { setPane('history'); return; }
+  if (cmd === 'import-pptx' || cmd === 'import-docx') {
+    window.dispatchEvent(new CustomEvent('hb:import', { detail: { kind: cmd === 'import-pptx' ? 'pptx' : 'docx' } }));
+    return;
+  }
   if (cmd === 'tab-design') { showTab('design'); return; }
   if (cmd === 'tab-help') { showTab('help'); return; }
   const id = CMD_TARGET[cmd];
@@ -301,6 +312,143 @@ document.addEventListener('click', (e) => {
   runCommand(el.dataset.cmd, el);
 });
 
+// ---------- U6：命令面板 / F1 快捷键总表 / 专注模式 / 功能区折叠 / 自绘标题栏 ----------
+let paletteRef = null;
+function attachPalette(p) { paletteRef = p; }
+
+function toggleRibbonCollapsed(force) {
+  const next = typeof force === 'boolean' ? force : !document.documentElement.classList.contains('ribbon-collapsed');
+  document.documentElement.classList.toggle('ribbon-collapsed', next);
+  document.body.classList.toggle('ribbon-collapsed', next);
+  if (stateReady) patchState({ ribbonCollapsed: next });
+  return next;
+}
+
+function toggleFocusMode(force) {
+  const next = typeof force === 'boolean' ? force : !document.body.classList.contains('focus-mode');
+  document.body.classList.toggle('focus-mode', next);
+  const hint = $('focus-exit');
+  if (hint) hint.hidden = !next;
+  const btn = $('btn-focus-mode');
+  if (btn) btn.setAttribute('aria-pressed', String(next));
+  try { window.__hb?.canvas?.applyScale?.(); } catch (_) { /* 画布尚未初始化 */ }
+  if (next) {
+    const exitBtn = $('btn-focus-exit');
+    if (exitBtn) exitBtn.focus();
+  }
+  return next;
+}
+
+async function applyCustomTitlebar(enabled, persist = true) {
+  const on = !!enabled;
+  let r = null;
+  try { r = await invokeWindow('set_custom_titlebar', { enabled: on }); } catch (_) { r = { ok: false, error: '命令不可用' }; }
+  // 无头/不支持环境：mock 返回 {ok:true} 正常生效；显式失败则回退
+  if (r && r.ok === false) {
+    document.documentElement.classList.remove('custom-titlebar');
+    const controls = $('win-controls');
+    if (controls) controls.hidden = true;
+    const chk = $('chk-custom-titlebar');
+    if (chk) chk.checked = false;
+    toast(`自绘标题栏不可用：${r.error || '当前环境不支持'}`, { type: 'fail' });
+    return false;
+  }
+  document.documentElement.classList.toggle('custom-titlebar', on);
+  const controls = $('win-controls');
+  if (controls) controls.hidden = !on;
+  const chk = $('chk-custom-titlebar');
+  if (chk) chk.checked = on;
+  if (persist && stateReady) patchState({ customTitlebar: on });
+  return true;
+}
+
+async function invokeWindow(cmd, args) {
+  if (window.__TAURI__?.core?.invoke) return window.__TAURI__.core.invoke(cmd, args || {});
+  return { ok: true };
+}
+
+function bindU6Shell() {
+  initShortcuts();
+
+  // 标题栏搜索框（占位文案「搜索命令、页面、块、模板」，点击打开命令面板）
+  $('cmd-search-box')?.addEventListener('click', () => paletteRef?.open());
+
+  // 帮助按钮
+  $('btn-help-shortcuts')?.addEventListener('click', () => openShortcuts());
+  $('btn-shortcuts-ribbon')?.addEventListener('click', () => openShortcuts());
+  $('btn-focus-mode')?.addEventListener('click', () => toggleFocusMode());
+  $('btn-focus-exit')?.addEventListener('click', () => toggleFocusMode(false));
+
+  // 设置：自绘标题栏 / 草稿恢复
+  const chkTitlebar = $('chk-custom-titlebar');
+  if (chkTitlebar) chkTitlebar.addEventListener('change', () => applyCustomTitlebar(chkTitlebar.checked, true));
+  const chkRecover = $('chk-auto-recover');
+  if (chkRecover) chkRecover.addEventListener('change', () => patchState({ autoRecover: chkRecover.checked }));
+
+  // 自绘标题栏的窗口控制
+  $('btn-win-min')?.addEventListener('click', () => invokeWindow('win_minimize'));
+  $('btn-win-max')?.addEventListener('click', () => invokeWindow('win_toggle_maximize'));
+  $('btn-win-close')?.addEventListener('click', () => invokeWindow('win_close'));
+  const titlebar = document.querySelector('.titlebar');
+  if (titlebar) {
+    titlebar.addEventListener('dblclick', (e) => {
+      if (!document.documentElement.classList.contains('custom-titlebar')) return;
+      if (e.target.closest('button, input')) return;
+      invokeWindow('win_toggle_maximize');
+    });
+  }
+
+  // 捕获阶段：先于 app.js 的 document keydown 处理全局快捷键，避免编辑态/选中态抢先响应
+  window.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    const k = (e.key || '').toLowerCase();
+    if (ctrl && !e.altKey && !e.shiftKey && k === 'k') {
+      e.preventDefault(); e.stopPropagation();
+      if (paletteRef?.isOpen()) paletteRef.close(); else paletteRef?.open();
+      return;
+    }
+    if (e.key === 'F1' && !ctrl && !e.altKey) {
+      e.preventDefault(); e.stopPropagation();
+      openShortcuts();
+      return;
+    }
+    if (ctrl && e.key === 'F1') {
+      e.preventDefault(); e.stopPropagation();
+      toggleRibbonCollapsed();
+      return;
+    }
+    if (ctrl && e.shiftKey && !e.altKey && k === 'h') {
+      e.preventDefault(); e.stopPropagation();
+      toggleFocusMode();
+      return;
+    }
+    if (ctrl && e.shiftKey && !e.altKey && (k === 'c' || k === 'v')) {
+      const fp = window.__hb?.formatPainter;
+      const ae = document.activeElement;
+      if (fp && !(ae && (ae.isContentEditable || /^(INPUT|TEXTAREA)$/.test(ae.tagName || '')))) {
+        e.preventDefault(); e.stopPropagation();
+        if (k === 'c') fp.copy(); else fp.paste();
+        return;
+      }
+    }
+    if (e.altKey && !ctrl && !e.shiftKey && ['1', '2', '3', '4', '5', '6', '7'].includes(e.key)) {
+      e.preventDefault(); e.stopPropagation();
+      setPane(['props', 'data', 'annot', 'script', 'refs', 'structure', 'history'][Number(e.key) - 1]);
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (isShortcutsOpen()) { e.preventDefault(); e.stopPropagation(); closeShortcuts(); return; }
+      if (paletteRef?.isOpen()) { e.preventDefault(); e.stopPropagation(); paletteRef.close(); return; }
+      if (window.__hbRefs?.handleEscape?.()) { e.preventDefault(); e.stopPropagation(); return; }
+      const ird = $('import-report-dialog');
+      if (ird && !ird.hidden) { e.preventDefault(); e.stopPropagation(); ird.hidden = true; return; }
+      if (document.body.classList.contains('focus-mode')) { e.preventDefault(); e.stopPropagation(); toggleFocusMode(false); return; }
+    }
+  }, true);
+}
+bindU6Shell();
+
 // ---------- 键盘：Esc 关闭浮层（挂 window：覆盖真实按键与无头脚本派发到 window 的事件） ----------
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
@@ -336,6 +484,10 @@ async function initShell() {
   }
   if (st.leftTab && st.leftTab !== 'slides') showLeft(st.leftTab);
   if (st.ribbonTab && st.ribbonTab !== 'start') showTab(st.ribbonTab);
+  if (st.ribbonCollapsed) toggleRibbonCollapsed(true);
+  if (st.customTitlebar) applyCustomTitlebar(true, false);
+  const chkRecover = $('chk-auto-recover');
+  if (chkRecover) chkRecover.checked = st.autoRecover !== false;
   stateReady = true;
   // U2+：功能区自定义（排序 / 显隐）在状态就绪后应用，改动写入 app_state.json
   window.__ribbonCustom = initRibbonCustom(st.ribbonCustom || null, {
@@ -350,4 +502,15 @@ initShell();
 window.__shell = {
   showTab, showLeft, setPane, collapsePane, openSettings, closeSettings, runCommand,
   renderRecent, reloadRecent: loadRecent, applyThemeMode, toggleTheme,
+  // U6
+  attachPalette,
+  getPalette: () => paletteRef,
+  openShortcuts, closeShortcuts,
+  toggleFocusMode,
+  isFocusMode: () => document.body.classList.contains('focus-mode'),
+  toggleRibbonCollapsed,
+  isRibbonCollapsed: () => document.documentElement.classList.contains('ribbon-collapsed'),
+  applyCustomTitlebar,
 };
+// app.js 若先于外壳完成初始化，可通过 window.__hbPalette 补挂命令面板
+if (window.__hbPalette) attachPalette(window.__hbPalette);

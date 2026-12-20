@@ -2,7 +2,7 @@
 // 取消在每页边界检查，取消后不调用写盘命令 → 不留半成品文件。
 
 import { invoke } from './ipc.js';
-import { defaultExportPath, buildPptxModel, exportPdf } from './export.js';
+import { defaultExportPath, buildPptxModel, exportPdf, exportPdfHeadless } from './export.js';
 import { renderSlidePng } from './export-png.js';
 
 export function parsePageSpec(spec, total, currentIndex = 0) {
@@ -171,19 +171,42 @@ export function createExportCenter(hooks = {}) {
         const r = await invoke('export_pptx', { path: target, payload: model });
         if (!r?.ok) throw new Error(r?.error || '导出 PPTX 失败');
         const kb = Math.max(1, Math.round((r.bytes || 0) / 1024));
-        const msg = `已导出 ${r.slides || pages.length} 页 PPTX · ${kb} KB${r.notes ? ` · 备注 ${r.notes} 页` : ''}`;
+        const notes = [];
+        const allSlides = doc?.content?.slides || [];
+        if (allSlides.some((sl) => (sl.blocks || []).some((b) => b.type === 'chart'))) notes.push('图表按 PNG 内嵌');
+        if (allSlides.some((sl) => sl.transition && sl.transition.type && sl.transition.type !== 'none')) notes.push('切换以静态页导出');
+        if (allSlides.some((sl) => (sl.blocks || []).some((b) => Array.isArray(b.animations) && b.animations.length))) notes.push('动画以静态页导出');
+        const extra = notes.length ? ` · 提示：${notes.join('、')}` : '';
+        const msg = `已导出 ${r.slides || pages.length} 页 PPTX · ${kb} KB${r.notes ? ` · 备注 ${r.notes} 页` : ''}${extra}`;
         setProgress(pages.length, pages.length, msg);
         hooks.setStatus?.(`✓ ${msg}：${r.path || target}`, 'ok');
         showToast(msg, true, r.path || target);
       } else if (fmt === 'pdf') {
-        const n = await exportPdf(doc, hooks.getDataView?.(), {
+        let target = outPath || defaultExportPath(hooks.getDocPath?.(), 'pdf');
+        if (!/\.pdf$/i.test(target)) target += '.pdf';
+        if (pathInput) pathInput.value = target;
+        // W8：优先无头直出到文件；不支持/失败时回退系统打印对话框
+        const head = await exportPdfHeadless(doc, hooks.getDataView?.(), target, {
           pages, onProgress, beforePrint: () => !shouldCancel(),
         });
         if (shouldCancel()) throw new Error('EXPORT_CANCELLED');
-        const msg = `已调起打印：${n || pages.length} 页 · 选「另存为 PDF」保持矢量`;
-        setProgress(pages.length, pages.length, msg);
-        hooks.setStatus?.(`✓ ${msg}`, 'ok');
-        showToast(msg, true, '');
+        if (head?.ok) {
+          const kb = Math.max(1, Math.round((head.bytes || 0) / 1024));
+          const msg = `已导出 ${head.pages || pages.length} 页 PDF · ${kb} KB`;
+          setProgress(pages.length, pages.length, msg);
+          hooks.setStatus?.(`✓ ${msg}：${head.path || target}`, 'ok');
+          showToast(msg, true, head.path || target);
+        } else {
+          const n = await exportPdf(doc, hooks.getDataView?.(), {
+            pages, onProgress, beforePrint: () => !shouldCancel(),
+          });
+          if (shouldCancel()) throw new Error('EXPORT_CANCELLED');
+          const reason = head?.error || '无头打印不可用';
+          const msg = `已回退系统打印（${reason}）：${n || pages.length} 页 · 选「另存为 PDF」保持矢量`;
+          setProgress(pages.length, pages.length, msg);
+          hooks.setStatus?.(`✓ ${msg}`, 'ok');
+          showToast(msg, true, '');
+        }
       } else if (fmt === 'png') {
         const dir = outPath || dirOf(hooks.getDocPath?.()) || '导出图片';
         const stem = stemOf(hooks.getDocPath?.(), doc.manifest?.title);

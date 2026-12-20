@@ -7,13 +7,17 @@ use serde::ser::SerializeStruct;
 
 pub const FORMAT: &str = "hb";
 pub const FORMAT_VERSION: u32 = 1;
-pub const APP_VERSION: &str = "0.0.2";
+pub const APP_VERSION: &str = "0.0.3";
 
 pub const FILE_MANIFEST: &str = "manifest.json";
 pub const FILE_CONTENT: &str = "content.json";
 pub const FILE_ANNOTATIONS: &str = "annotations.json";
 pub const FILE_SOURCES: &str = "sources.json";
 pub const FILE_LAYOUT: &str = "layout.json";
+/// U7a：可选参考文献库（CSL-JSON 快照 + 来源信息），缺省不写出。
+pub const FILE_REFERENCES: &str = "references.json";
+/// V5 W1：可选母版/版式部件（masters/layouts），缺省视为内置单母版 + 空白版式。
+pub const FILE_LAYOUTS: &str = "layouts.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +56,9 @@ pub struct Manifest {
     /// V3 §14.2：能力标记（如 ["theme-tokens","table-block"]），缺省不写。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<String>>,
+    /// V5 W2：可选物理页面尺寸（id/width_px/height_px），缺省 16:9、不写出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -95,10 +102,36 @@ pub struct Block {
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
     pub content: serde_json::Value,
+    // ---- V5 W1/W2：以下均为可选，缺省值不写出，旧包零迁移 ----
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotate: f64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_h: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_v: bool,
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub opacity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
 }
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+fn is_zero(v: &f64) -> bool {
+    v.abs() < 1e-9
+}
+fn default_one() -> f64 {
+    1.0
+}
+fn is_one(v: &f64) -> bool {
+    (*v - 1.0).abs() < 1e-9
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,6 +141,14 @@ pub struct Slide {
     #[serde(default)]
     pub notes: String,
     pub blocks: Vec<Block>,
+    /// V5 W1：页面所用版式（缺省 blank），块 placeholder 继承用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_id: Option<String>,
+    /// V5 W6：隐藏页（本轮仅存储与导出跳过，演示跳过待 W6 开放）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -361,6 +402,12 @@ pub struct Document {
     pub annotations: Annotations,
     pub sources: Sources,
     pub layout: LayoutCfg,
+    /// U7a：可选参考文献库（references.json，原样 JSON 值）；无该条目时为 None 且不写出。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<serde_json::Value>,
+    /// V5 W1：可选母版/版式（layouts.json，原样 JSON 值）；无该条目时用内置默认母版。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layouts: Option<serde_json::Value>,
     /// 包内其他文件（cache/scripts/assets），路径 -> 字节
     pub extras: std::collections::BTreeMap<String, Vec<u8>>,
 }
@@ -384,6 +431,7 @@ impl Document {
                 updated_at: now,
                 app_version: APP_VERSION.to_string(),
                 capabilities: None,
+                page_size: None,
             },
             content: Content {
                 slides: vec![Slide {
@@ -391,6 +439,9 @@ impl Document {
                     name: "第 1 页".to_string(),
                     notes: String::new(),
                     blocks: vec![],
+                    layout_id: None,
+                    hidden: false,
+                    section: None,
                 }],
             },
             annotations: Annotations { rules: vec![] },
@@ -414,6 +465,8 @@ impl Document {
                 footer: FooterCfg { text: String::new() },
                 canvas: CanvasCfg::default(),
             },
+            references: None,
+            layouts: None,
             extras: std::collections::BTreeMap::new(),
         }
     }
