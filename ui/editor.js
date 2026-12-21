@@ -11,7 +11,7 @@
 import { applyRect } from './render/blocks/text.js';
 import { commitEdit } from './render/blocks/index.js';
 import { BASE_W, BASE_H } from './render/canvas.js';
-import { hasRuns, normalizeRuns, runsToContent, applyMarkRange, clearMarksRange, renderRunsInto, selectionOffsets, restoreSelection } from './runs.js';
+import { hasRuns, normalizeRuns, runsToContent, applyMarkRange, clearMarksRange, clearMarkKeysRange, plainText, renderRunsInto, selectionOffsets, restoreSelection } from './runs.js';
 import { applyBlockTransform, transformGroupChildren, snapAngle, angleBetween } from './render/blocks/geometry.js';
 
 const HANDLE_DIRS = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -255,8 +255,19 @@ export function createEditor(canvas, hooks = {}) {
   }
 
   // ---------- 指针交互 ----------
+  const viewport = canvas.viewport;
+  // R1/R9：可交互白名单（空页按钮/占位符/表单/编辑态）与框选起点（空白或画布外围工作区）
+  const INTERACTIVE_SEL = '.hb-empty-page, .hb-ph-hint, .hb-grid-overlay, button, a, input, select, textarea, [contenteditable="true"], [data-no-drag]';
+
+  function beginMarquee(e, captureEl) {
+    marquee = { startX: e.clientX, startY: e.clientY, base: e.shiftKey ? selectedIds.slice() : [], active: false, captureEl: captureEl || slide };
+    try { (captureEl || slide).setPointerCapture(e.pointerId); } catch (_) {}
+    e.preventDefault();
+  }
+
   function onPointerDown(e) {
     if (e.button !== 0) return;
+    if (e.target.closest(INTERACTIVE_SEL)) return; // R1：让按钮/占位/表单自己处理点击，不进入框选或拖拽
     if (marquee) { marquee = null; removeMarqueeEl(); }
     const handle = e.target.closest('.hb-resize');
     const rotateHandle = e.target.closest('.hb-rotate');
@@ -365,11 +376,29 @@ export function createEditor(canvas, hooks = {}) {
       syncSelectionDom();
       notifySelect();
     }
-    marquee = { startX: e.clientX, startY: e.clientY, base: e.shiftKey ? selectedIds.slice() : [], active: false };
-    try { slide.setPointerCapture(e.pointerId); } catch (_) {}
-    e.preventDefault();
+    beginMarquee(e, slide);
   }
   slide.addEventListener('pointerdown', onPointerDown);
+
+  // R9：画布外围工作区（viewport/sizer 空白处）也能起框；块与占位按钮不在此列
+  function onViewportPointerDown(e) {
+    if (e.button !== 0) return;
+    if (e.target.closest('.hb-block, .hb-empty-page, .hb-ph-hint, button, a, input, select, textarea, [data-no-drag]')) return;
+    if (e.target.closest('.hb-slide')) return; // 画布内空白由 slide 的监听处理
+    if (marquee) { marquee = null; removeMarqueeEl(); }
+    if (!e.shiftKey && selectedIds.length) {
+      selectedIds = [];
+      primaryId = null;
+      syncSelectionDom();
+      notifySelect();
+    }
+    beginMarquee(e, viewport);
+  }
+  viewport.addEventListener('pointerdown', onViewportPointerDown);
+  // 在画布外围起框时，指针事件被 viewport 捕获，移动/松开需在 viewport 上收尾
+  viewport.addEventListener('pointermove', (e) => { if (marquee && marquee.captureEl === viewport) onPointerMove(e); });
+  viewport.addEventListener('pointerup', (e) => { if (marquee && marquee.captureEl === viewport) onPointerUp(e); });
+  viewport.addEventListener('pointercancel', (e) => { if (marquee && marquee.captureEl === viewport) onPointerUp(e); });
 
   function removeMarqueeEl() {
     if (marqueeEl) { marqueeEl.remove(); marqueeEl = null; }
@@ -528,7 +557,11 @@ export function createEditor(canvas, hooks = {}) {
   }
 
   function onPointerUp(e) {
-    if (marquee) { finishMarquee(e); return; }
+    if (marquee) {
+      try { marquee.captureEl?.releasePointerCapture?.(e.pointerId); } catch (_) {}
+      finishMarquee(e);
+      return;
+    }
     if (!drag) return;
     const d = drag;
     drag = null;
@@ -679,6 +712,49 @@ export function createEditor(canvas, hooks = {}) {
     return true;
   }
 
+  /**
+   * R36：设置/清除单个行内标记键（如 size / font）。
+   * value=null 时只删除该键（保留 b/i/color 等），不清空整段格式；文本写回前校验不为空。
+   */
+  function setInlineMarkKey(key, value) {
+    if (!editingId || !key) return false;
+    const el = blockEl(editingId);
+    const inner = el?.querySelector('.hb-text-inner');
+    const block = findBlock(editingId);
+    if (!inner || !inner.isContentEditable || !block) return false;
+    const sel = selectionOffsets(inner);
+    const hasSel = !!(sel && sel.end > sel.start);
+    const base = normalizeRuns(block.content);
+    let runs;
+    if (value == null) {
+      if (hasSel) {
+        runs = clearMarkKeysRange(base, sel.start, sel.end, [key]);
+      } else {
+        runs = base.map((r) => {
+          if (!r.m || !(key in r.m)) return r;
+          const m = { ...r.m }; delete m[key];
+          return Object.keys(m).length ? { t: r.t, m } : { t: r.t };
+        });
+        if (block.content.runDefaults && key in block.content.runDefaults) {
+          const d = { ...block.content.runDefaults }; delete d[key];
+          if (Object.keys(d).length) block.content.runDefaults = d; else delete block.content.runDefaults;
+        }
+      }
+    } else if (hasSel) {
+      runs = applyMarkRange(base, sel.start, sel.end, { [key]: value });
+    } else {
+      runs = base.map((r) => ({ t: r.t, m: { ...(r.m || {}), [key]: value } }));
+    }
+    // 防文字消失：序列化文本为空而原文非空时回滚
+    const text0 = String(block.content.text ?? '');
+    if (text0 && !plainText(runs)) return false;
+    block.content = runsToContent(block.content, runs);
+    renderRunsInto(inner, normalizeRuns(block.content), canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
+    if (sel) restoreSelection(inner, sel.start, sel.end);
+    onDirty('format');
+    return true;
+  }
+
   // ---------- 删除 / 微调 ----------
   function deleteSelected() {
     if (!selectedIds.length) return false;
@@ -738,6 +814,7 @@ export function createEditor(canvas, hooks = {}) {
     editSelected,
     editBlock,
     applyInlineMark,
+    setInlineMarkKey,
     startEditing,
     deleteSelected,
     nudgeSelected,

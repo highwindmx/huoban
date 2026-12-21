@@ -105,7 +105,7 @@ pub fn demo_path() -> Option<PathBuf> {
 pub fn call(method: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let (script, bundled_py) = resolve_sidecar();
     if !script.exists() {
-        return Err(format!("sidecar 脚本不存在: {}", script.display()));
+        return Err(format!("SIDECAR_SPAWN: sidecar 脚本不存在: {}", script.display()));
     }
 
     let mut cmd = Command::new(python_exe(bundled_py.as_ref()));
@@ -118,7 +118,7 @@ pub fn call(method: &str, params: serde_json::Value) -> Result<serde_json::Value
     hide_console(&mut cmd);
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动 sidecar 失败: {e}"))?;
+        .map_err(|e| format!("SIDECAR_SPAWN: 启动 sidecar 失败: {e}"))?;
 
     let mut stdin = child.stdin.take().ok_or("无法获取 sidecar stdin")?;
     let request = serde_json::json!({
@@ -127,7 +127,7 @@ pub fn call(method: &str, params: serde_json::Value) -> Result<serde_json::Value
         "params": params,
     });
     writeln!(stdin, "{}", request.to_string())
-        .map_err(|e| format!("写入请求失败: {e}"))?;
+        .map_err(|e| format!("SIDECAR_WRITE: 写入请求失败: {e}"))?;
     drop(stdin);
 
     let stdout = child.stdout.take().ok_or("无法获取 sidecar stdout")?;
@@ -135,20 +135,47 @@ pub fn call(method: &str, params: serde_json::Value) -> Result<serde_json::Value
     let mut line = String::new();
     reader
         .read_line(&mut line)
-        .map_err(|e| format!("读取响应失败: {e}"))?;
+        .map_err(|e| format!("SIDECAR_READ: 读取响应失败: {e}"))?;
+    if line.trim().is_empty() {
+        let mut stderr_buf = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            use std::io::Read;
+            let _ = se.read_to_string(&mut stderr_buf);
+        }
+        let _ = child.wait();
+        let tail = stderr_buf.trim();
+        let tail = if tail.len() > 600 { &tail[tail.len() - 600..] } else { tail };
+        return Err(if tail.is_empty() {
+            "SIDECAR_CRASH: sidecar 无响应输出（可能启动失败或崩溃）".to_string()
+        } else {
+            format!("SIDECAR_CRASH: sidecar 无响应输出: {tail}")
+        });
+    }
 
     let response: serde_json::Value =
-        serde_json::from_str(line.trim()).map_err(|e| format!("解析响应失败: {e}, 原始: {line}"))?;
+        serde_json::from_str(line.trim()).map_err(|e| format!("SIDECAR_ENCODING: 解析响应失败: {e}, 原始: {line}"))?;
 
     if response.get("ok") == Some(&serde_json::Value::Bool(true)) {
         Ok(response.get("result").cloned().unwrap_or(serde_json::Value::Null))
     } else {
-        let msg = response
-            .get("error")
+        let err_obj = response.get("error");
+        let code = err_obj
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("SIDECAR_ERROR");
+        let msg = err_obj
             .and_then(|e| e.get("message"))
             .and_then(|m| m.as_str())
-            .unwrap_or("sidecar 返回错误");
-        Err(msg.to_string())
+            .unwrap_or("sidecar 返回错误（无 message）");
+        let detail = err_obj
+            .and_then(|e| e.get("detail"))
+            .and_then(|d| d.as_str())
+            .unwrap_or("");
+        if detail.trim().is_empty() {
+            Err(format!("[{code}] {msg}"))
+        } else {
+            Err(format!("[{code}] {msg}\n{detail}"))
+        }
     }
 }
 

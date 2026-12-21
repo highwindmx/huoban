@@ -5,6 +5,7 @@
 
 import { paintCites, buildCitationIndex } from '../../references.js';
 import { renderRunsInto, serializeRunsFromDom, normalizeRuns, hasRuns, runsToContent } from '../../runs.js';
+import { getSource, readScriptPayload, textFromPayload } from '../../content-source.js';
 
 export const TEXT_COLORS = {
   primary: '#B4372A',
@@ -37,11 +38,21 @@ export function render(block, ctx) {
   const inner = document.createElement('div');
   inner.className = 'hb-text-inner';
   inner.spellcheck = false;
-  const raw = String(c.text ?? '');
+  // #12：脚本来源的文本块读产物，手写来源读 content.text
+  let effectiveText = c.text ?? '';
+  const src = getSource(block);
+  if (src.kind === 'script') {
+    const payload = readScriptPayload(ctx?.doc, src.output);
+    const t = textFromPayload(payload);
+    if (t != null) effectiveText = t;
+  }
+  const raw = String(effectiveText ?? '');
   inner.dataset.raw = raw;
   if (hasRuns(c)) renderRunsInto(inner, normalizeRuns(c), ctx);
   else paintCites(inner, raw, ctx?.citeIndex || buildCitationIndex(ctx?.doc));
   applyTextFormat(el, inner, c);
+  // #12：脚本驱动的内容为只读，避免手改与脚本产物冲突
+  if (src.kind === 'script') { inner.contentEditable = 'false'; el.classList.add('hb-script-driven'); }
   el.appendChild(inner);
   return el;
 }
@@ -75,6 +86,14 @@ export function applyTextFormat(el, inner, c = {}) {
   if (c.underline === true) deco.push('underline');
   if (c.strike === true) deco.push('line-through');
   inner.style.textDecoration = deco.join(' ');
+  // R36：块级字体族 / 字号（缺省继承主题与样式）
+  if (c.font) {
+    const f = String(c.font).trim();
+    inner.style.fontFamily = /^["']/.test(f) ? `${f}, var(--doc-body-font)` : `"${f.replace(/"/g, '\\"')}", var(--doc-body-font)`;
+  } else {
+    inner.style.fontFamily = '';
+  }
+  inner.style.fontSize = Number(c.size) > 0 ? `${Number(c.size)}px` : '';
   el.classList.toggle('tb-bold', c.bold === true);
 }
 

@@ -155,6 +155,42 @@ export function buildStaticTable(block) {
 /** 所有表格来源的统一入口：返回 { table, error }。 */
 export function getTableData(block, doc, viewOverride = null) {
   const c = block.content || {};
+  // #12：统一内容来源——script 来源优先（content.source.kind）
+  const src = c.source && typeof c.source === 'object' ? c.source : null;
+  if (src && src.kind === 'script') {
+    const name = src.output || block.binding?.output || `cache/tables/${block.id}.json`;
+    const j = parseExtraJson(doc, name);
+    if (!j || !Array.isArray(j.columns) || !Array.isArray(j.rows)) {
+      return { table: null, error: `脚本表格快照缺失：${name}（请点「刷新表格」运行脚本）` };
+    }
+    const rowsIn = j.rows.map((r) => {
+      if (Array.isArray(r)) {
+        const o = {};
+        (j.columns || []).forEach((cc, i) => { o[colKey(cc)] = r[i] ?? ''; });
+        return o;
+      }
+      return r && typeof r === 'object' ? r : {};
+    });
+    const columns = normalizeColumns(j.columns, rowsIn);
+    const maxRows = clampMaxRows(c.max_rows, 20);
+    const shown = rowsIn.slice(0, maxRows);
+    return {
+      table: {
+        title: c.title || j.title || '',
+        columns,
+        rows: shown.map((r) => { const o = {}; columns.forEach((cc) => { o[cc.key] = r[cc.key]; }); return o; }),
+        total_rows: rowsIn.length,
+        shown_rows: shown.length,
+        truncated: rowsIn.length > shown.length,
+      },
+      error: '',
+    };
+  }
+  if (src && src.kind === 'data' && src.sourceId) {
+    const view = viewOverride || readDataView(doc, src.sourceId);
+    if (!view) return { table: null, error: '数据源尚未刷新：请先在「数据」窗格添加/刷新数据源' };
+    return buildSourceTable(block, doc, view);
+  }
   if (c.mode === 'static') return buildStaticTable(block);
   if (block.binding?.script) {
     const name = block.binding.output || `cache/tables/${block.id}.json`;

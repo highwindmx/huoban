@@ -7,6 +7,7 @@
 import { buildCitationIndex } from '../references.js';
 import { masterBackground, emptyPlaceholders } from '../layouts.js';
 import { pageSizeOf, isA4 } from '../deck.js';
+import { getReview } from '../review.js';
 
 export const BASE_W = 1920;
 export const BASE_H = 1080;
@@ -111,6 +112,18 @@ export function createCanvas(host, opts = {}) {
     const bg = doc?.layouts ? masterBackground(doc, s) : '';
     slide.style.background = bg || '';
 
+    // R21/R23：12 列网格层随画布渲染（编辑态、块下方；演示/导出/无文档时不存在）
+    if (opts.editable !== false && doc?.layout?.canvas?.show_grid === true) {
+      const grid = document.createElement('div');
+      grid.className = 'hb-grid-overlay';
+      grid.setAttribute('aria-hidden', 'true');
+      for (let i = 1; i < 12; i++) {
+        const line = document.createElement('i');
+        line.style.left = `${(i / 12) * 100}%`;
+        grid.appendChild(line);
+      }
+      slide.appendChild(grid);
+    }
     for (const block of s.blocks) {
       if (block.hidden === true) continue; // V5 W4：隐藏块不渲染（编辑态与导出/演示一致）
       renderBlock(slide, block, ctx);
@@ -133,6 +146,52 @@ export function createCanvas(host, opts = {}) {
           opts.onPlaceholderClick?.(def, s);
         });
         slide.appendChild(hint);
+      }
+    }
+    // V5.1 R35：批注气泡/定位针（仅编辑态；隐藏由 body.comments-hidden 控制）
+    if (opts.editable !== false && doc && !s.hidden) {
+      let comments = [];
+      try {
+        comments = (getReview(doc).comments || []).filter((c) => (c.pageIndex ?? 0) === pageIndex && !c.resolved);
+      } catch (_) { comments = []; }
+      if (comments.length) {
+        const layer = document.createElement('div');
+        layer.className = 'hb-comment-layer';
+        let loose = 0;
+        for (const c of comments) {
+          const b = c.blockId ? (s.blocks || []).find((x) => x.id === c.blockId) : null;
+          const r = b?.rect || null;
+          let x, y;
+          if (r) {
+            x = Math.min(0.94, (Number(r.x) || 0) + (Number(r.w) || 0));
+            y = Math.min(0.92, Math.max(0.02, Number(r.y) || 0));
+          } else {
+            x = 0.955;
+            y = Math.min(0.86, 0.12 + loose * 0.09);
+            loose++;
+          }
+          const pin = document.createElement('button');
+          pin.type = 'button';
+          pin.className = 'hb-comment-pin';
+          pin.dataset.commentId = c.id;
+          pin.dataset.blockId = c.blockId || '';
+          pin.title = `${c.author || '我'}：${c.text || ''}`;
+          pin.style.left = `${x * 100}%`;
+          pin.style.top = `${y * 100}%`;
+          pin.textContent = '✎';
+          layer.appendChild(pin);
+          const bubble = document.createElement('button');
+          bubble.type = 'button';
+          bubble.className = 'hb-comment-bubble';
+          bubble.dataset.commentId = c.id;
+          bubble.dataset.blockId = c.blockId || '';
+          bubble.style.left = `${x * 100}%`;
+          bubble.style.top = `${y * 100}%`;
+          const txt = String(c.text || '').replace(/\s+/g, ' ').slice(0, 48);
+          bubble.innerHTML = `<b>${(c.author || '我').replace(/[<>&]/g, '')}</b><span>${txt.replace(/[<>&]/g, '')}${String(c.text || '').length > 48 ? '…' : ''}</span>`;
+          layer.appendChild(bubble);
+        }
+        slide.appendChild(layer);
       }
     }
     onNavigate(pageIndex, doc.content.slides.length);
@@ -176,14 +235,56 @@ export function createCanvas(host, opts = {}) {
 
   // ---- 整体缩放 ----
   const ZOOM_MIN = 0.3;
-  const ZOOM_MAX = 5;
+  const ZOOM_MAX = 8;
+  // R37：按钮/快捷键按档位步进（50/100/150/200/400%），Ctrl+滚轮保持连续
+  const ZOOM_STEPS = [0.5, 1, 1.5, 2, 4];
+
+  // R22：以视口中心对应的画布坐标为锚点缩放（切换 zoom 前后调整滚动位置）
+  function captureViewCenter() {
+    const sr = stage.getBoundingClientRect();
+    const vr = viewport.getBoundingClientRect();
+    if (!(scale > 0) || !(sr.width > 0) || !(vr.width > 0)) return null;
+    return {
+      cx: ((vr.left + vr.width / 2) - sr.left) / scale, // 画布逻辑坐标（0..baseW）
+      cy: ((vr.top + vr.height / 2) - sr.top) / scale,
+    };
+  }
+  function restoreViewCenter(center) {
+    if (!center) return;
+    const sr = stage.getBoundingClientRect();
+    const vr = viewport.getBoundingClientRect();
+    const dx = (sr.left + center.cx * scale) - (vr.left + vr.width / 2);
+    const dy = (sr.top + center.cy * scale) - (vr.top + vr.height / 2);
+    if (Math.abs(dx) > 0.5) viewport.scrollLeft += dx;
+    if (Math.abs(dy) > 0.5) viewport.scrollTop += dy;
+  }
+
   function setZoom(z) {
-    zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, z));
+    const next = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Number(z) || 1));
+    const center = captureViewCenter();
+    zoom = next;
     applyScale();
+    restoreViewCenter(center);
     return zoom;
   }
   function zoomBy(f) { return setZoom(zoom * f); }
   function resetZoom() { return setZoom(1); }
+  /** R37：按 50/100/150/200/400 档位步进（dir=+1 放大 / -1 缩小） */
+  function zoomStep(dir) {
+    const eps = 1e-3;
+    if (dir > 0) {
+      const next = ZOOM_STEPS.find((s) => s > zoom + eps);
+      return setZoom(next ?? ZOOM_STEPS[ZOOM_STEPS.length - 1]);
+    }
+    const lower = ZOOM_STEPS.filter((s) => s < zoom - eps);
+    return setZoom(lower.length ? lower[lower.length - 1] : ZOOM_STEPS[0]);
+  }
+  /** R37：状态栏输入百分比（10–800 整数），越界/非法返回 null 不改变缩放 */
+  function setZoomPercent(pct) {
+    const n = Number(pct);
+    if (!Number.isFinite(n) || Math.round(n) !== n || n < 10 || n > 800) return null;
+    return setZoom(n / 100);
+  }
 
   // ResizeObserver：容器尺寸就绪/变化时重算适配比例
   if (typeof ResizeObserver !== 'undefined') {
@@ -207,6 +308,8 @@ export function createCanvas(host, opts = {}) {
     getZoom: () => zoom,
     setZoom,
     zoomBy,
+    zoomStep,
+    setZoomPercent,
     resetZoom,
     getPageIndex: () => pageIndex,
     currentSlide,

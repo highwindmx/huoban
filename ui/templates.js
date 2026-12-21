@@ -4,7 +4,12 @@
 
 export const TEMPLATE_META = [
   { id: 'bar', name: '柱状图', file: 'templates/bar.py', desc: '竖向柱状图，正值蓝 / 负值红，几何与内置 svg-native 一致' },
+  { id: 'hbar', name: '条形图', file: 'templates/hbar.py', desc: '横向条形图，适合类别名较长的排名对比' },
   { id: 'line', name: '折线图', file: 'templates/line.py', desc: '折线 + 数据点，带淡网格，几何与内置一致（标注可对齐）' },
+  { id: 'area', name: '面积图', file: 'templates/area.py', desc: '折线下方填充半透明面积，强调累计量级' },
+  { id: 'pie', name: '饼图', file: 'templates/pie.py', desc: '按数值列占比绘制扇形并标注百分比' },
+  { id: 'stacked-bar', name: '堆叠柱', file: 'templates/stacked-bar.py', desc: '第二分类列作堆叠段，显示各柱合计' },
+  { id: 'combo', name: '柱线组合', file: 'templates/combo.py', desc: '数值列画柱，第二个数值列画折线（双轴）' },
   { id: 'scatter', name: '散点图', file: 'templates/scatter.py', desc: '类别点图：带纵轴刻度、横向网格与数值标签' },
   { id: 'waterfall', name: '瀑布图', file: 'templates/waterfall.py', desc: '把数值列当增量逐项累加，涨蓝跌红，柱间虚线相连' },
   // U3 表格脚本模板（输出 table JSON，绑定到 table 块）

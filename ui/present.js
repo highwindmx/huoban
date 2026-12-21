@@ -30,6 +30,7 @@ export function createPresenter(opts = {}) {
 
   const root = document.getElementById('present-root');
   let open = false;
+  let closing = false;
   let index = 0;
   let notesVisible = false;
   let notesSize = Number(getNotesSize()) || 17;
@@ -432,6 +433,7 @@ export function createPresenter(opts = {}) {
   }
 
   function onFullscreenChange() {
+    if (closing) return;
     if (open && !document.fullscreenElement) close();
   }
   function onResize() { if (open) fit(); }
@@ -527,8 +529,11 @@ export function createPresenter(opts = {}) {
     }
   }
 
-  function close() {
+  async function close() {
+    // V5.1 R5：幂等异步收尾，先拆本地状态，再确保演讲者窗口关闭（失败重试 + 副窗自关兜底）
+    if (closing) return;
     if (!open) return;
+    closing = true;
     open = false;
     speakerActive = false;
     clearInterval(ticker);
@@ -540,7 +545,6 @@ export function createPresenter(opts = {}) {
     cancelJump();
     if (typeof unlistenCommands === 'function') { try { unlistenCommands(); } catch (_) {} }
     unlistenCommands = null;
-    speakerHooks?.close?.();
     root.classList.remove('open', 'show-notes', 'blank-black', 'blank-white', 'hud-hidden');
     document.body.classList.remove('presenting');
     window.removeEventListener('keydown', onKey, true);
@@ -549,12 +553,28 @@ export function createPresenter(opts = {}) {
     document.removeEventListener('fullscreenchange', onFullscreenChange);
     root.removeEventListener('click', onRootClick);
     root.removeEventListener('click', onHudClick);
+    const closeSpeakerOnce = async () => {
+      if (!speakerHooks?.close) return { ok: true };
+      return Promise.race([
+        Promise.resolve(speakerHooks.close()).catch((e) => ({ ok: false, error: String(e?.message || e) })),
+        new Promise((res) => setTimeout(() => res({ ok: false, error: 'presenter_close 超时' }), 2000)),
+      ]);
+    };
+    let r = await closeSpeakerOnce();
+    if (!r || r.ok === false) {
+      onNotice?.('演讲者窗口关闭失败，正在重试…', 'wait');
+      r = await closeSpeakerOnce();
+    }
+    if (r && r.ok === false) {
+      try { speakerHooks.forceExit?.(r.error || 'presenter_close 失败'); } catch (_) {}
+    }
     try {
       if (document.fullscreenElement && document.exitFullscreen) {
         const p = document.exitFullscreen();
         if (p && p.catch) p.catch(() => {});
       }
     } catch (_) { /* ignore */ }
+    closing = false;
   }
 
   return {

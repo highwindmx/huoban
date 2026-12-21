@@ -180,6 +180,10 @@ function groupOf(tabId, gid) {
 function renderDialog(msg = '') {
   const body = $('rc-body');
   if (!body) return;
+  // #3：重建 innerHTML 前记住右侧命令列的滚动位置，调整后恢复，避免跳回顶部
+  const oldItems = body.querySelector('.rc-col-items');
+  const savedScroll = oldItems ? oldItems.scrollTop : 0;
+  const savedTab = selectedTabId;
   if (!model.tabs.some((t) => t.id === selectedTabId)) {
     selectedTabId = (model.tabs.find((t) => !t.hidden) || model.tabs[0])?.id || 'start';
   }
@@ -238,6 +242,11 @@ function renderDialog(msg = '') {
   });
   const hint = $('rc-hint');
   if (hint) hint.textContent = msg;
+  // #3：同一选项卡内调整才恢复滚动；切换选项卡时从顶部开始
+  if (savedTab === selectedTabId) {
+    const newItems = body.querySelector('.rc-col-items');
+    if (newItems) newItems.scrollTop = savedScroll;
+  }
 }
 
 function commit(msg = '') {

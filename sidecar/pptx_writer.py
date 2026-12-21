@@ -221,23 +221,71 @@ _SHAPE_PREST = {
 }
 
 
+_LINE_ENDS = {"arrow": "arrow", "triangle": "triangle", "circle": "oval", "diamond": "diamond"}
+
+
+def _ln_xml(stroke, extra_ends=True, head="none", tail="none", force_color="") -> str:
+    """V5.1 P4：统一描边 → a:ln（颜色 / 粗细 / 虚线 / 线形端点）。"""
+    stroke = stroke or {}
+    color = str(stroke.get("color") or "").strip() or force_color
+    width = max(1, int(round(float(stroke.get("width") or 2) * 12700)))
+    style = str(stroke.get("style") or "").lower()
+    dash = ""
+    if style == "dashed":
+        dash = '<a:prstDash val="dash"/>'
+    elif style == "dotted":
+        dash = '<a:prstDash val="sysDot"/>'
+    ends = ""
+    if extra_ends:
+        h = _LINE_ENDS.get(str(head or "none"))
+        t = _LINE_ENDS.get(str(tail or "none"))
+        if h:
+            ends += f'<a:headEnd type="{h}" w="med" len="med"/>'
+        if t:
+            ends += f'<a:tailEnd type="{t}" w="med" len="med"/>'
+    if not color:
+        return '<a:ln><a:noFill/></a:ln>'
+    return (f'<a:ln w="{width}"><a:solidFill><a:srgbClr val="{_hex_color(color, "8B949E")}"/></a:solidFill>'
+            f'{dash}{ends}</a:ln>')
+
+
 def _shape_xml(sid, blk, name) -> str:
-    """W2：形状块 → p:sp 预设几何（fill/stroke/框内文字）。"""
-    kind = _SHAPE_PREST.get(blk.get("shape") or "rect", "rect")
-    fill = _hex_color(blk.get("fill"), "E5E7EB")
+    """W2 / V5.1 P4：形状块 → p:sp 预设几何（fill 可透明 / stroke 粗细线型 / 线形端点 / 圆角 / 框内文字）。"""
+    shape = str(blk.get("shape") or "rect")
+    kind = _SHAPE_PREST.get(shape, "rect")
+    is_line = shape == "line"
     stroke = blk.get("stroke") or {}
-    line = (f'<a:ln w="{max(1, int(float(stroke.get("width") or 2) * 12700))}">'
-            f'<a:solidFill><a:srgbClr val="{_hex_color(stroke.get("color"), "8B949E")}"/></a:solidFill></a:ln>') if stroke.get("color") else '<a:ln><a:noFill/></a:ln>'
+    fill_val = str(blk.get("fill") or "").strip()
+    if is_line:
+        # 线形本体由 a:ln 描边，不填充
+        fill_xml = '<a:noFill/>'
+        line = _ln_xml(stroke, force_color="8B949E", head=blk.get("lineStart"), tail=blk.get("lineEnd"))
+    else:
+        if fill_val and fill_val.lower() not in ("none", "transparent"):
+            fill_xml = f'<a:solidFill><a:srgbClr val="{_hex_color(fill_val, "E5E7EB")}"/></a:solidFill>'
+        else:
+            fill_xml = '<a:noFill/>'
+        line = _ln_xml(stroke)
+    geom = f'<a:prstGeom prst="{kind}"><a:avLst/></a:prstGeom>'
+    if kind == "roundRect" and blk.get("radius"):
+        try:
+            rect = blk.get("rect") or {}
+            short_px = max(1.0, min(float(rect.get("w", 0.1)) * 1920.0, float(rect.get("h", 0.1)) * 1080.0))
+            adj = max(0, min(50000, int(round(float(blk.get("radius")) / short_px * 100000))))
+            geom = (f'<a:prstGeom prst="roundRect"><a:avLst>'
+                    f'<a:gd name="adj" fmla="val {adj}"/></a:avLst></a:prstGeom>')
+        except (TypeError, ValueError):
+            pass
     paras = blk.get("paragraphs") or []
     body = ""
-    if paras:
+    if paras and not is_line:
         parts = "".join(_para_xml(p) for p in paras)
         body = (f'<p:txBody><a:bodyPr wrap="square" lIns="0" tIns="0" rIns="0" bIns="0" '
                 f'anchor="ctr"><a:noAutofit/></a:bodyPr><a:lstStyle/>{parts}</p:txBody>')
     return (
         f'<p:sp><p:nvSpPr><p:cNvPr id="{sid}" name="{_attr(name)}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
-        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}<a:prstGeom prst="{kind}"><a:avLst/></a:prstGeom>'
-        f'<a:solidFill><a:srgbClr val="{fill}"/></a:solidFill>{line}</p:spPr>{body}</p:sp>'
+        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}{geom}'
+        f'{fill_xml}{line}</p:spPr>{body}</p:sp>'
     )
 
 
@@ -265,11 +313,16 @@ def _pic_xml(sid, blk, rid, name) -> str:
             except (TypeError, ValueError):
                 vals.append(f'{k}="0"')
         src = f'<a:srcRect {" ".join(vals)}/>'
+    # V5.1 R12：图片描边（颜色 / 粗细 / 虚线）
+    img_ln = ""
+    st = blk.get("stroke") or {}
+    if str(st.get("color") or "").strip():
+        img_ln = _ln_xml(st, extra_ends=False)
     return (
         f'<p:pic><p:nvPicPr><p:cNvPr id="{sid}" name="{_attr(name)}" descr="{descr}"/>'
         f'<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
         f'<p:blipFill><a:blip r:embed="{rid}"/>{src}<a:stretch><a:fillRect/></a:stretch></p:blipFill>'
-        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+        f'<p:spPr>{_xfrm(blk.get("rect"), blk)}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>{img_ln}</p:spPr></p:pic>'
     )
 
 

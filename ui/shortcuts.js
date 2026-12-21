@@ -37,7 +37,7 @@ export const SHORTCUT_GROUPS = [
       ['Ctrl+A', '全选当前页块'],
       ['Esc', '逐级取消（编辑 → 选择 → 专注模式）'],
       ['Tab / Shift+Tab', '循环选中下一块 / 上一块'],
-      ['Ctrl+C / X / V / D', '复制 / 剪切 / 粘贴 / 快速复制'],
+      ['Ctrl+C / X / V / D', '复制 / 剪切 / 粘贴 / 再制（按「复制方式」设置）'],
       ['方向键', '微调 1px（Shift 10px）'],
       ['F2 / Enter', '编辑选中文本块'],
       ['Delete / Backspace', '删除选中块'],

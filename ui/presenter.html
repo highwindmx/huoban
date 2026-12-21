@@ -27,6 +27,9 @@
   .pv-blank { position: fixed; inset: 0; z-index: 10; display: none; }
   body.blank-black .pv-blank { display: block; background: #000; }
   body.blank-white .pv-blank { display: block; background: #FFF; }
+  .pv-status { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 12px; background: rgba(11,14,20,.92); color: #E6EDF3; font-size: 18px; }
+  .pv-status[hidden] { display: none; }
+  .pv-status .pv-sub { font-size: 13px; color: #8B949E; }
 </style>
 </head>
 <body>
@@ -57,9 +60,28 @@
     <button data-act="exit">退出演示</button>
   </div>
   <div class="pv-blank"></div>
+  <div class="pv-status" id="pv-status">
+    <div id="pv-status-text">等待主窗口开始演示…</div>
+    <div class="pv-sub">从活板的视图 → 演讲者视图启动；此窗口会随主窗口退出自动关闭。</div>
+    <button type="button" id="pv-close-win">关闭窗口</button>
+  </div>
 <script>
 (function () {
   var lastCur = null, lastNext = null;
+  var lastStateAt = 0, connected = false, closing = false;
+  var statusEl = document.getElementById('pv-status');
+  var statusText = document.getElementById('pv-status-text');
+  function setStatus(msg) {
+    if (!statusEl) return;
+    if (msg) { statusEl.hidden = false; if (statusText) statusText.textContent = msg; }
+    else statusEl.hidden = true;
+  }
+  function selfClose(reason) {
+    if (closing) return;
+    closing = true;
+    setStatus(reason || '正在关闭演讲者窗口…');
+    try { window.close(); } catch (_) {}
+  }
   function fit() {
     ['.pv-current .pv-stage', '.pv-next .pv-stage'].forEach(function (sel) {
       var st = document.querySelector(sel);
@@ -71,6 +93,9 @@
   }
   function apply(st) {
     if (!st) return;
+    connected = true;
+    lastStateAt = Date.now();
+    setStatus('');
     var cur = document.getElementById('pv-cur');
     var nxt = document.getElementById('pv-next');
     if (st.currentHtml !== lastCur) { cur.innerHTML = st.currentHtml || ''; lastCur = st.currentHtml; }
@@ -93,15 +118,39 @@
   }
   document.addEventListener('click', function (e) {
     var b = e.target.closest('button[data-act]');
-    if (b) emit(b.dataset.act);
+    if (b) {
+      if (b.dataset.act === 'close') { selfClose('已关闭演讲者窗口'); return; }
+      emit(b.dataset.act);
+      return;
+    }
+    if (e.target && e.target.id === 'pv-close-win') selfClose('已关闭演讲者窗口');
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape') { e.preventDefault(); emit('exit'); }
   });
   window.addEventListener('resize', fit);
   fit();
   if (window.__TAURI__ && window.__TAURI__.event) {
-    window.__TAURI__.event.listen('hb-presenter-state', function (ev) { apply(ev.payload); });
+    window.__TAURI__.event.listen('hb-presenter-state', function (ev) {
+      if (ev && ev.payload) apply(ev.payload);
+    });
+    window.__TAURI__.event.listen('hb-presenter-exit', function () {
+      selfClose('主窗口已退出演示，正在关闭…');
+    });
+    // 心跳：主窗口 3s 无状态更新视为失联，自动关闭避免残留空白窗口
+    setInterval(function () {
+      if (closing) return;
+      if (connected && Date.now() - lastStateAt > 3000) {
+        selfClose('主窗口已停止演示，正在关闭…');
+      } else if (!connected && Date.now() - lastStateAt > 8000) {
+        lastStateAt = Date.now();
+        setStatus('等待主窗口开始演示…');
+      }
+    }, 1000);
   } else {
     document.getElementById('pv-notes').textContent = '请在活板主窗口通过「演讲者视图」启动演示。';
   }
+  window.addEventListener('pagehide', function () { closing = true; });
 })();
 </script>
 </body>

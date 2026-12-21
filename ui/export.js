@@ -15,6 +15,7 @@ import { resolveTheme, hexNoHash, fontFace } from './theme.js';
 import { pageSizeOf, isA4 } from './deck.js';
 import { compileCitations, buildCitationIndex, resolveRefsItems } from './references.js';
 import { hasRuns, normalizeRuns } from './runs.js';
+import { normalizeShape } from './shapes.js';
 
 // 与 index.html 中画布文字样式保持一致：h1 76px / h2 56px / body 38px（1920×1080 基准）
 const STYLE_PX = { h1: 76, h2: 56, body: 38, note: 28, quote: 34, caption: 26 };
@@ -265,10 +266,11 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
   }
 
   if (b.type === 'text') {
-    const fontPx = STYLE_PX[c.style] || STYLE_PX.body;
+    const fontPx = Number(c.size) > 0 ? Number(c.size) : (STYLE_PX[c.style] || STYLE_PX.body);
     const alignCode = c.align === 'center' ? 'c' : c.align === 'right' ? 'r' : 'l';
     const hex = hexNoHash(resolveTextColor(c.color, doc));
     const base = { bold: c.bold === true || c.style === 'h1' || c.style === 'h2', fontKind: c.style || 'body' };
+    if (c.font) base.font = String(c.font);
     if (c.italic === true) base.italic = true;
     if (c.underline === true) base.underline = true;
     if (c.strike === true) base.strike = true;
@@ -336,12 +338,32 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
   }
 
   if (b.type === 'shape') {
+    const n = normalizeShape(c);
     const textContent = typeof c.text === 'string' ? { text: c.text } : (c.text || null);
     const base = { color: CT('text', C_TEXT), fontKind: 'body' };
+    const paragraphs = textContent ? richParagraphs(textContent, 30, base, ctx, 'ctr') : [];
+    // V5.1 R13：自定义 SVG 形状 → 栅格化为 PNG 嵌入（PPTX 预设几何无法承载任意路径）
+    if (n.kind === 'custom' && n.shapeRef?.svg) {
+      try {
+        const color = n.fill || n.stroke.color || '#57606A';
+        const svg = String(n.shapeRef.svg).replace(/currentColor/gi, color);
+        const png = await rasterizeSvgText(svg);
+        if (png) {
+          out.push({ kind: 'image', rect, data: png.split(',')[1], ext: 'png', alt: n.shapeRef.name || '自定义形状' });
+          if (paragraphs.length) out.push({ kind: 'text', rect, anchor: 'ctr', paragraphs });
+          return;
+        }
+      } catch (_) { /* 降级为矩形导出 */ }
+    }
     out.push({
-      kind: 'shape', rect, shape: c.shape || 'rect', fill: c.fill || '#E5E7EB',
-      stroke: c.stroke || {}, radius: c.radius || 12,
-      paragraphs: textContent ? richParagraphs(textContent, 30, base, ctx, 'ctr') : [],
+      kind: 'shape', rect,
+      shape: n.isLegacy ? n.raw : (n.kind === 'custom' ? 'rect' : n.kind),
+      fill: n.fill || null,
+      stroke: { color: n.stroke.color, width: n.stroke.width, style: n.stroke.style },
+      radius: n.kind === 'rect' ? (n.radius || 0) : 0,
+      lineStart: n.lineStart || 'none',
+      lineEnd: n.lineEnd || 'none',
+      paragraphs,
     });
     return;
   }
@@ -366,8 +388,11 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
     const asset = c.asset || c.src || '';
     const img = await rasterizeAsset(doc, asset, rasterCache);
     if (img) {
+      const imgStroke = (c.stroke && c.stroke.color && Number(c.stroke.width) > 0)
+        ? { color: c.stroke.color, width: Number(c.stroke.width) || 2, style: c.stroke.style === 'dashed' ? 'dashed' : 'solid' }
+        : null;
       out.push({ kind: 'image', rect, data: img.data, ext: img.ext, alt: c.alt || asset || b.type,
-        crop: c.crop || null });
+        crop: c.crop || null, stroke: imgStroke });
     } else {
       out.push({
         kind: 'text', rect, anchor: 'ctr',

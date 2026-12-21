@@ -33,7 +33,10 @@ export function renderAnnotations(slideEl, doc, dataView) {
   const rules = doc.annotations?.rules || [];
   const blocks = collectCurrentBlocks(slideEl);
 
-  for (const rule of rules) {
+  // V5.1 R34：数组顺序 = 从上到下，上方规则优先（覆盖下方）
+  // 由列表底部向上依次应用，上方规则最后应用从而覆盖下方冲突属性
+  for (let ri = rules.length - 1; ri >= 0; ri--) {
+    const rule = rules[ri];
     if (rule.enabled === false) continue; // U3：停用的规则跳过求值
     const block = blocks.get(rule.target);
     if (!block || !block.el) continue; // 目标块不在本页

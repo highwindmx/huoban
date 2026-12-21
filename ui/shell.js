@@ -20,6 +20,11 @@ const CMD_TARGET = {
   'export-pdf': 'btn-export-pdf',
   present: 'btn-present',
   'add-text': 'btn-add-text',
+  'add-table': 'btn-add-table',
+  'refs-pick': 'btn-refs-pick',
+  'refs-local': 'btn-refs-local',
+  'refs-sync': 'btn-refs-sync',
+  'history-clear': 'btn-history-clear',
   'add-image': 'btn-add-image',
   'add-shape': 'btn-add-shape',
   'master-view': 'btn-master-view',
@@ -53,12 +58,25 @@ function runCommand(cmd, sourceEl) {
   if (cmd === 'settings') { openSettings(); return; }
   if (cmd === 'save-as') { window.dispatchEvent(new CustomEvent('hb:save-as')); return; } // 由 app.js 提供实现
   if (cmd === 'pane-props') { setPane('props'); return; }
-  if (cmd === 'pane-data') { setPane('data'); return; }
+  if (cmd === 'pane-data') { setPane('code'); return; }
   if (cmd === 'pane-annot') { setPane('annot'); return; }
-  if (cmd === 'pane-script') { setPane('script'); return; }
+  if (cmd === 'pane-annot-rule') { setPane('annot-rule'); return; }
+  if (cmd === 'pane-script') {
+    // V5.1 §4.2：脚本命令打开可拖动脚本浮窗，并定位到代码栏
+    setPane('code');
+    window.__hbScripts?.expand?.();
+    return;
+  }
   if (cmd === 'pane-refs') { setPane('refs'); return; }
-  if (cmd === 'pane-structure') { setPane('structure'); return; }
-  if (cmd === 'pane-history') { setPane('history'); return; }
+  if (cmd === 'pane-structure') { window.__hb?.openStructureDialog?.(); return; }
+  if (cmd === 'pane-history') {
+    if (document.querySelector('.left-tab[data-left="history"]')) { showLeft('history'); return; }
+    setPane('history'); return;
+  }
+  if (cmd === 'pane-review') {
+    if (document.querySelector('.left-tab[data-left="review"]')) { showLeft('review'); return; }
+    setPane('review'); return;
+  }
   if (cmd === 'import-pptx' || cmd === 'import-docx') {
     window.dispatchEvent(new CustomEvent('hb:import', { detail: { kind: cmd === 'import-pptx' ? 'pptx' : 'docx' } }));
     return;
@@ -105,6 +123,8 @@ const tabs = Array.from(document.querySelectorAll('.tab[data-tab]'));
 const panels = Array.from(document.querySelectorAll('.ribbon-panel[data-panel]'));
 
 function showTab(name) {
+  // V5.1 R25：旧 ribbonTab（data / annot）与未知值回落到「开始」
+  if (!tabs.some((x) => x.dataset.tab === name)) name = 'start';
   tabs.forEach((t) => {
     const on = t.dataset.tab === name;
     t.classList.toggle('active', on);
@@ -112,8 +132,35 @@ function showTab(name) {
   });
   panels.forEach((p) => p.classList.toggle('active', p.dataset.panel === name));
   if (stateReady) patchState({ ribbonTab: name });
+  requestAnimationFrame(syncRibbonOverflow);
 }
 tabs.forEach((t) => t.addEventListener('click', () => showTab(t.dataset.tab)));
+
+// V5.1 R3 二次：窄窗口下功能区面板横向滚动兜底（组宽不收缩、不越界）。
+// 滚轮上下滚动在面板可横向滚动时转为横向，并标记左右渐隐提示。
+function syncRibbonOverflow() {
+  panels.forEach((p) => {
+    if (!p.classList.contains('active')) return;
+    const max = p.scrollWidth - p.clientWidth;
+    if (max <= 1) p.dataset.overflow = '';
+    else if (p.scrollLeft <= 1) p.dataset.overflow = 'right';
+    else if (p.scrollLeft >= max - 1) p.dataset.overflow = 'left';
+    else p.dataset.overflow = 'both';
+  });
+}
+panels.forEach((p) => {
+  p.addEventListener('scroll', syncRibbonOverflow, { passive: true });
+  p.addEventListener('wheel', (e) => {
+    if (e.ctrlKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    if (p.scrollWidth <= p.clientWidth + 1) return;
+    const step = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaY;
+    if ((step < 0 && p.scrollLeft <= 0) || (step > 0 && p.scrollLeft >= p.scrollWidth - p.clientWidth)) return;
+    p.scrollLeft += step;
+    e.preventDefault();
+    syncRibbonOverflow();
+  }, { passive: false });
+});
+window.addEventListener('resize', syncRibbonOverflow);
 
 // ---------- 左侧导航分段（幻灯片 / 大纲） ----------
 const leftTabs = Array.from(document.querySelectorAll('.left-tab[data-left]'));
@@ -127,6 +174,7 @@ function showLeft(name) {
     b.hidden = b.dataset.leftBody !== name;
   });
   if (stateReady) patchState({ leftTab: name });
+  window.dispatchEvent(new CustomEvent('hb:left-change', { detail: { name } }));
 }
 leftTabs.forEach((t) => t.addEventListener('click', () => showLeft(t.dataset.left)));
 
@@ -137,6 +185,10 @@ const taskPanes = Array.from(document.querySelectorAll('.task-pane[data-pane]'))
 let activePane = 'props';
 
 function setPane(name) {
+  // V5.1 R31/R32：历史与审阅已迁到左栏，旧调用自动转左栏标签
+  if (name === 'history' || name === 'review') { showLeft(name); return; }
+  // V5.1 R31：旧 pane id 兼容（data / script → code）
+  if (name === 'data' || name === 'script') name = 'code';
   activePane = name;
   if (paneWrap) paneWrap.classList.remove('collapsed');
   railBtns.forEach((b) => {
@@ -144,9 +196,12 @@ function setPane(name) {
     b.classList.toggle('active', on);
     b.setAttribute('aria-pressed', String(on));
   });
-  taskPanes.forEach((p) => p.classList.toggle('active', p.dataset.pane === name));
+  taskPanes.forEach((p) => p.classList.toggle('active', p.dataset.pane === name && !p.hidden));
   if (stateReady) patchState({ pane: name });
+  window.dispatchEvent(new CustomEvent('hb:pane-change', { detail: { pane: name } }));
 }
+// #5：分段条点击 → 切换到对应子窗格
+document.querySelectorAll('.ds-subtab').forEach((b) => b.addEventListener('click', () => setPane(b.dataset.dsSub)));
 function collapsePane() {
   activePane = '';
   if (paneWrap) paneWrap.classList.add('collapsed');
@@ -271,9 +326,20 @@ onRecentChange(renderRecent);
 
 // ---------- 设置对话框 ----------
 const settingsDialog = $('settings-dialog');
+function showSetPage(name) {
+  document.querySelectorAll('.set-nav-item').forEach((b) => {
+    const on = b.dataset.setPage === name;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  document.querySelectorAll('.set-page').forEach((p) => p.classList.toggle('active', p.dataset.setPage === name));
+  if (stateReady) patchState({ settingsPage: name });
+}
+document.querySelectorAll('.set-nav-item').forEach((b) => b.addEventListener('click', () => showSetPage(b.dataset.setPage)));
 function openSettings() {
   if (!settingsDialog) return;
   settingsDialog.hidden = false;
+  window.dispatchEvent(new CustomEvent('hb:settings-open'));
   const first = settingsDialog.querySelector('input, select, button');
   if (first) first.focus();
 }
@@ -333,7 +399,7 @@ function toggleFocusMode(force) {
   if (btn) btn.setAttribute('aria-pressed', String(next));
   try { window.__hb?.canvas?.applyScale?.(); } catch (_) { /* 画布尚未初始化 */ }
   if (next) {
-    const exitBtn = $('btn-focus-exit');
+    const exitBtn = $('focus-exit');
     if (exitBtn) exitBtn.focus();
   }
   return next;
@@ -377,7 +443,7 @@ function bindU6Shell() {
   $('btn-help-shortcuts')?.addEventListener('click', () => openShortcuts());
   $('btn-shortcuts-ribbon')?.addEventListener('click', () => openShortcuts());
   $('btn-focus-mode')?.addEventListener('click', () => toggleFocusMode());
-  $('btn-focus-exit')?.addEventListener('click', () => toggleFocusMode(false));
+  $('focus-exit')?.addEventListener('click', () => toggleFocusMode(false));
 
   // 设置：自绘标题栏 / 草稿恢复
   const chkTitlebar = $('chk-custom-titlebar');
@@ -432,9 +498,18 @@ function bindU6Shell() {
         return;
       }
     }
-    if (e.altKey && !ctrl && !e.shiftKey && ['1', '2', '3', '4', '5', '6', '7'].includes(e.key)) {
+    if (e.altKey && e.shiftKey && !ctrl && ['1', '2', '3', '4', '5'].includes(e.key)) {
       e.preventDefault(); e.stopPropagation();
-      setPane(['props', 'data', 'annot', 'script', 'refs', 'structure', 'history'][Number(e.key) - 1]);
+      // V5.1 R32：Alt+Shift+1..5 切左栏（幻灯片 / 大纲 / 历史 / 审阅 / 查找）
+      const leftMap = { 1: 'slides', 2: 'outline', 3: 'history', 4: 'review', 5: 'find' };
+      if (leftMap[e.key]) showLeft(leftMap[e.key]);
+      return;
+    }
+    if (e.altKey && !ctrl && !e.shiftKey && ['1', '2', '3', '4', '5'].includes(e.key)) {
+      e.preventDefault(); e.stopPropagation();
+      // V5.1 §4.1：Alt+1 属性 / Alt+2 代码 / Alt+3 标注 / Alt+4 标注规则 / Alt+5 文献
+      const paneMap = { 1: 'props', 2: 'code', 3: 'annot', 4: 'annot-rule', 5: 'refs' };
+      if (paneMap[e.key]) setPane(paneMap[e.key]);
       return;
     }
     if (e.key === 'Escape') {
@@ -479,13 +554,20 @@ applyThemeMode('light', false);
 async function initShell() {
   const st = await loadState();
   applyThemeMode(st.uiTheme || 'light', false);
-  if (typeof st.pane === 'string' && st.pane !== 'props') {
-    if (st.pane === '') collapsePane(); else setPane(st.pane);
+  // V5.1 R31：旧状态容错（data/script → code；structure 收起；history/review 转左栏）
+  let savedPane = typeof st.pane === 'string' ? st.pane : 'props';
+  if (savedPane === 'structure') savedPane = '';
+  if (savedPane === 'data' || savedPane === 'script') savedPane = 'code';
+  if (savedPane === 'history' || savedPane === 'review') { showLeft(savedPane); savedPane = 'props'; }
+  if (savedPane !== 'props') {
+    if (savedPane === '') collapsePane(); else setPane(savedPane);
   }
-  if (st.leftTab && st.leftTab !== 'slides') showLeft(st.leftTab);
+  const LEFT_VALID = ['slides', 'outline', 'history', 'review', 'find'];
+  if (st.leftTab && st.leftTab !== 'slides' && LEFT_VALID.includes(st.leftTab)) showLeft(st.leftTab);
   if (st.ribbonTab && st.ribbonTab !== 'start') showTab(st.ribbonTab);
   if (st.ribbonCollapsed) toggleRibbonCollapsed(true);
   if (st.customTitlebar) applyCustomTitlebar(true, false);
+  if (st.settingsPage) showSetPage(st.settingsPage);
   const chkRecover = $('chk-auto-recover');
   if (chkRecover) chkRecover.checked = st.autoRecover !== false;
   stateReady = true;
@@ -493,6 +575,7 @@ async function initShell() {
   window.__ribbonCustom = initRibbonCustom(st.ribbonCustom || null, {
     onPersist: (m) => patchState({ ribbonCustom: m }),
     onTabHidden: (id) => showTab(id),
+    onApplied: () => requestAnimationFrame(syncRibbonOverflow),
   });
   await loadRecent();
 }
@@ -500,7 +583,8 @@ initShell();
 
 // 供无头断言与后续阶段使用
 window.__shell = {
-  showTab, showLeft, setPane, collapsePane, openSettings, closeSettings, runCommand,
+  showTab, showLeft, setPane, collapsePane, openSettings, closeSettings, runCommand, showSetPage,
+  getLeft: () => document.querySelector('.left-tab.active[data-left]')?.dataset.left || 'slides',
   renderRecent, reloadRecent: loadRecent, applyThemeMode, toggleTheme,
   // U6
   attachPalette,
@@ -510,6 +594,7 @@ window.__shell = {
   isFocusMode: () => document.body.classList.contains('focus-mode'),
   toggleRibbonCollapsed,
   isRibbonCollapsed: () => document.documentElement.classList.contains('ribbon-collapsed'),
+  syncRibbonOverflow,
   applyCustomTitlebar,
 };
 // app.js 若先于外壳完成初始化，可通过 window.__hbPalette 补挂命令面板

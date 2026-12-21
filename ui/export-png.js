@@ -3,6 +3,7 @@
 
 import { docThemeVars } from './theme.js';
 import { buildCitationIndex } from './references.js';
+import { embeddedFontVars } from './font-embed.js';
 
 let cachedCss = null;
 
@@ -37,7 +38,9 @@ export async function renderSlidePng(doc, dataView, pageIndex, scale, renderBloc
   wrap.appendChild(stage);
 
   const xhtml = new XMLSerializer().serializeToString(wrap);
-  const styleXml = `<style xmlns="http://www.w3.org/1999/xhtml"><![CDATA[${collectCssText()}]]></style>`;
+  // #15：嵌入字体子集随 PNG 导出注入（foreignObject 内需自带 @font-face）
+  const fontCss = embeddedFontVars(doc);
+  const styleXml = `<style xmlns="http://www.w3.org/1999/xhtml"><![CDATA[${collectCssText()}\n${fontCss}]]></style>`;
   const openEnd = xhtml.indexOf('>');
   const xhtmlStyled = xhtml.slice(0, openEnd + 1) + styleXml + xhtml.slice(openEnd + 1);
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${1920 * scale}" height="${1080 * scale}">`

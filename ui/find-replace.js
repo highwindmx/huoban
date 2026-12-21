@@ -1,5 +1,6 @@
-// V5 W4：查找与替换（Ctrl+F / Ctrl+H）。
-// 仅匹配 content.text 与演讲者备注纯文本；替换重建为单 run（清除原 runs/runDefaults 并在状态栏提示）。
+// V5 W4 / V5.1 R33：查找与替换（Ctrl+F / Ctrl+H），左栏任务面板。
+// 匹配 content.text（含形状文字对象）、页眉/页脚/图题、演讲者备注与表格单元格（只读展示）。
+import { getTableData } from './table-model.js';
 
 function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -51,6 +52,31 @@ export function collectHits(doc, query, scope = 'all', current = 0) {
     for (const b of slide.blocks || []) {
       if (!b || !['text', 'header', 'footer', 'caption', 'shape', 'table'].includes(b.type)) continue;
       const c = b.content || {};
+      if (b.type === 'table') {
+        try {
+          const td = getTableData(b, doc, null);
+          const tb = td?.table;
+          if (tb && Array.isArray(tb.rows)) {
+            const cols = tb.columns || [];
+            tb.rows.forEach((row, ri) => {
+              for (const col of cols) {
+                const val = row?.[col.key];
+                if (val === null || val === undefined) continue;
+                const text = String(val);
+                if (text.toLowerCase().includes(low) && q) {
+                  let at = text.toLowerCase().indexOf(low);
+                  out.push({
+                    slideIndex: i, slideName: slide.name || `第 ${i + 1} 页`, field: 'cell', blockId: b.id,
+                    row: ri, col: col.key, start: at, end: at + q.length,
+                    snippet: `${col.title || col.key}: ${text.slice(0, 40)}`,
+                  });
+                }
+              }
+            });
+          }
+        } catch (_) { /* 表格快照缺失忽略 */ }
+        continue;
+      }
       if (typeof c.text === 'string') add(i, slide, 'text', b.id, c.text);
       else if (c.text && typeof c.text === 'object' && typeof c.text.text === 'string') add(i, slide, 'text', b.id, c.text.text);
     }
@@ -60,16 +86,18 @@ export function collectHits(doc, query, scope = 'all', current = 0) {
 }
 
 export function initFindReplace(hooks = {}) {
+  const host = document.getElementById('find-panel-host') || document.body;
   const overlay = document.createElement('div');
-  overlay.className = 'fr-overlay';
+  overlay.className = 'fr-panel';
   overlay.id = 'find-replace-dialog';
   overlay.hidden = true;
-  overlay.innerHTML = `<div class="fr-box" role="dialog" aria-modal="true" aria-label="查找与替换">
-    <div class="fr-head"><strong>查找与替换</strong><button type="button" class="dialog-close" data-fr="close" title="关闭（Esc）">✕</button></div>
+  overlay.setAttribute('role', 'region');
+  overlay.setAttribute('aria-label', '查找与替换');
+  overlay.innerHTML = `
     <div class="fr-grid">
-      <label>查找</label><input type="text" id="fr-query" placeholder="输入要查找的文本" />
-      <label>替换为</label><input type="text" id="fr-replace" placeholder="替换文本（可留空）" />
-      <label>范围</label><select id="fr-scope"><option value="current">当前页</option><option value="all" selected>全部页（含备注）</option><option value="notes">仅备注</option></select>
+      <label for="fr-query">查找</label><input type="text" id="fr-query" placeholder="输入要查找的文本" />
+      <label for="fr-replace">替换为</label><input type="text" id="fr-replace" placeholder="替换文本（可留空）" />
+      <label for="fr-scope">范围</label><select id="fr-scope"><option value="current">当前页</option><option value="all" selected>全部页（含备注）</option><option value="notes">仅备注</option></select>
     </div>
     <div class="fr-actions">
       <button type="button" id="fr-find">查找</button>
@@ -77,9 +105,8 @@ export function initFindReplace(hooks = {}) {
       <button type="button" id="fr-replace-all">全部替换</button>
       <span class="fr-status" id="fr-status" role="status"></span>
     </div>
-    <div class="fr-results" id="fr-results"></div>
-  </div>`;
-  document.body.appendChild(overlay);
+    <div class="fr-results" id="fr-results"></div>`;
+  host.appendChild(overlay);
 
   const q = overlay.querySelector('#fr-query');
   const rep = overlay.querySelector('#fr-replace');
@@ -89,6 +116,8 @@ export function initFindReplace(hooks = {}) {
   let hits = [];
   let active = -1;
   let open = false;
+  let debounceTimer = null;
+  let prevLeft = null;
 
   const slideIndex = () => (typeof hooks.getCurrentIndex === 'function' ? hooks.getCurrentIndex() : 0);
   const doc = () => (typeof hooks.getDoc === 'function' ? hooks.getDoc() : null);
@@ -98,13 +127,44 @@ export function initFindReplace(hooks = {}) {
     status.className = `fr-status ${cls}`;
   }
 
+  function clearMark() {
+    document.querySelectorAll('.hb-fr-hit-mark').forEach((n) => {
+      const parent = n.parentNode;
+      if (!parent) return;
+      parent.replaceChild(document.createTextNode(n.textContent || ''), n);
+      parent.normalize?.();
+    });
+  }
+
+  function markHit() {
+    clearMark();
+    const h = hits[active];
+    if (!h || !h.blockId) return;
+    const el = document.querySelector(`.hb-block[data-block-id="${h.blockId}"]`);
+    if (!el) return;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+    let node;
+    while ((node = walker.nextNode())) {
+      const txt = node.nodeValue || '';
+      const at = txt.toLowerCase().indexOf(String(q.value || '').toLowerCase());
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, Math.min(txt.length, at + q.value.length));
+      const mark = document.createElement('span');
+      mark.className = 'hb-fr-hit-mark';
+      try { range.surroundContents(mark); } catch (_) { /* 跨节点忽略 */ }
+      break;
+    }
+  }
+
   function renderResults() {
     if (!hits.length) {
       results.innerHTML = q.value.trim() ? '<div class="fr-empty">没有匹配结果</div>' : '<div class="fr-empty">输入关键词开始查找</div>';
       return;
     }
     results.innerHTML = hits.map((h, i) => `<button type="button" class="fr-hit${i === active ? ' active' : ''}" data-i="${i}">
-      <span class="fr-loc">第 ${h.slideIndex + 1} 页 · ${h.field === 'notes' ? '备注' : esc(h.blockId)}</span>
+      <span class="fr-loc">第 ${h.slideIndex + 1} 页 · ${h.field === 'notes' ? '备注' : h.field === 'cell' ? '表格' : h.field === 'chrome' ? '页眉页脚' : esc(h.blockId)}</span>
       <span class="fr-snip">${esc(h.snippet)}</span></button>`).join('');
     results.querySelector('.fr-hit.active')?.scrollIntoView({ block: 'nearest' });
   }
@@ -116,11 +176,13 @@ export function initFindReplace(hooks = {}) {
     hooks.gotoSlide?.(h.slideIndex);
     if (h.blockId) hooks.selectBlock?.(h.blockId);
     renderResults();
+    markHit();
     setStatus(`第 ${i + 1} / ${hits.length} 个命中`, 'ok');
   }
 
   function search({ keep = false } = {}) {
     const d = doc();
+    clearMark();
     if (!d) { hits = []; active = -1; renderResults(); setStatus('请先打开文档', 'err'); return; }
     hits = collectHits(d, q.value, scope.value, slideIndex());
     if (!keep) active = hits.length ? 0 : -1;
@@ -131,9 +193,10 @@ export function initFindReplace(hooks = {}) {
 
   function replaceCurrent() {
     if (!hits.length || active < 0) { setStatus('没有可替换的命中', 'err'); return; }
+    const hit = hits[active];
+    if (hit.field === 'cell') { setStatus('表格单元格命中只读展示，请在表格中直接编辑', 'warn'); return; }
     const d = doc();
     if (!d) return;
-    const hit = hits[active];
     const replacement = rep.value;
     let cleared = false;
     hooks.commit?.('替换文本', () => {
@@ -151,6 +214,10 @@ export function initFindReplace(hooks = {}) {
     if (!hits.length) { setStatus('没有可替换的命中', 'err'); return; }
     const d = doc();
     if (!d) return;
+    hits = hits.filter((h) => h.field !== 'cell');
+    if (!hits.length) { setStatus('表格单元格命中只读展示，没有可替换的文本命中', 'warn'); return; }
+    const count = hits.length;
+    if (hits.length > 1 && typeof hooks.confirm === 'function' && !hooks.confirm(`将替换 ${count} 处，继续？`)) return;
     const groups = new Map();
     for (const h of hits) {
       const key = `${h.slideIndex}:${h.field}:${h.blockId}`;
@@ -171,40 +238,47 @@ export function initFindReplace(hooks = {}) {
         if (setFieldText(slide, first, text).hadRich) clearedCount++;
       }
     });
-    const count = hits.length;
     search();
     setStatus(clearedCount ? `已替换 ${count} 处；${clearedCount} 个块/备注的行内格式已清除为纯文本` : `已替换 ${count} 处`, clearedCount ? 'warn' : 'ok');
   }
 
   function show(replaceMode = false) {
+    if (!open) prevLeft = window.__shell?.getLeft?.() || 'slides';
     open = true;
     overlay.hidden = false;
+    hooks.showFind?.();
     const d = doc();
     if (d && q.value.trim()) search({ keep: true });
     setTimeout(() => { q.focus(); q.select(); }, 0);
-    if (replaceMode) rep.focus();
+    if (replaceMode) setTimeout(() => rep.focus(), 0);
   }
 
   function hide() {
+    const wasOpen = open;
     open = false;
     overlay.hidden = true;
+    clearMark();
+    if (wasOpen) hooks.hideFind?.(prevLeft || 'slides');
   }
 
   overlay.addEventListener('click', (e) => {
-    if (e.target === overlay || e.target.closest('[data-fr="close"]')) { hide(); return; }
     const hit = e.target.closest('.fr-hit');
     if (hit) jumpToHit(Number(hit.dataset.i));
   });
-  overlay.querySelector('#fr-find').addEventListener('click', () => { search(); if (hits.length) jumpToHit(0); });
+  overlay.querySelector('#fr-find').addEventListener('click', () => { search(); if (hits.length) jumpToHit(active < 0 ? 0 : active); });
   overlay.querySelector('#fr-replace-one').addEventListener('click', replaceCurrent);
   overlay.querySelector('#fr-replace-all').addEventListener('click', replaceAll);
-  q.addEventListener('input', () => search());
+  q.addEventListener('input', () => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => search(), 120);
+  });
   q.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); if (!hits.length) search(); else jumpToHit((active + 1) % hits.length); }
     if (e.key === 'Escape') { e.preventDefault(); hide(); }
   });
   rep.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); hide(); } });
   scope.addEventListener('change', () => search());
+  document.getElementById('btn-find-close')?.addEventListener('click', () => hide());
 
   window.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -227,8 +301,10 @@ export function initFindReplace(hooks = {}) {
     replaceAll,
     isOpen: () => open,
     getHits: () => hits.slice(),
+    getActive: () => active,
     setQuery: (v) => { q.value = v; },
     setReplace: (v) => { rep.value = v; },
     setScope: (v) => { scope.value = v; },
+    clearMark,
   };
 }

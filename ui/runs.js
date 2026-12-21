@@ -98,6 +98,32 @@ export function applyMarkRange(runs, start, end, mark) {
   return out;
 }
 
+/** R36：仅清除区间内指定标记键（保留 b/i/color 等其他标记） */
+export function clearMarkKeysRange(runs, start, end, keys) {
+  const text = plainText(runs);
+  const s = Math.max(0, Math.min(text.length, start));
+  const e = Math.max(s, Math.min(text.length, end));
+  if (s === e || !Array.isArray(keys) || !keys.length) return runs;
+  const out = [];
+  let pos = 0;
+  for (const r of runs || []) {
+    const seg = String(r?.t ?? '');
+    const lo = pos, hi = pos + seg.length;
+    const m0 = r?.m && Object.keys(r.m).length ? r.m : null;
+    const push = (t, m) => { if (t) out.push(m && Object.keys(m).length ? { t, m: { ...m } } : { t }); };
+    if (hi <= s || lo >= e) { push(seg, m0); pos = hi; continue; }
+    const a = Math.max(lo, s), b = Math.min(hi, e);
+    const keepM = m0 ? { ...m0 } : null;
+    const cutM = m0 ? { ...m0 } : null;
+    if (cutM) for (const k of keys) delete cutM[k];
+    if (a > lo) push(seg.slice(0, a - lo), keepM);
+    push(seg.slice(a - lo, b - lo), cutM);
+    if (b < hi) push(seg.slice(b - lo), keepM);
+    pos = hi;
+  }
+  return compactRuns(out);
+}
+
 /** 清除选中区间所有 run 标记（等价于「清除格式」）。 */
 export function clearMarksRange(runs, start, end) {
   const text = plainText(runs);
@@ -203,7 +229,10 @@ function markStyle(m) {
   else if (m.strike) s.textDecoration = 'line-through';
   if (m.color) s.color = m.color;
   if (m.size) s.fontSize = `${m.size}px`;
-  if (m.font) s.fontFamily = String(m.font);
+  if (m.font) {
+    const f = String(m.font).trim();
+    s.fontFamily = f ? (/^["']/.test(f) ? `${f}, var(--doc-body-font)` : `"${f.replace(/"/g, '\\"')}", var(--doc-body-font)`) : '';
+  }
   if (m.sub) s.verticalAlign = 'sub';
   if (m.sup) s.verticalAlign = 'super';
   if (m.code) {

@@ -4,6 +4,7 @@
 //   3. 包内 assets 路径 → 从 document.extras 读字节转 data URL（SVG/PNG/JPG/GIF/WEBP）
 
 import { cropStyle } from './geometry.js';
+import { getSource, readScriptPayload, imageFromPayload } from '../../content-source.js';
 
 export function render(block, ctx) {
   const el = document.createElement('div');
@@ -20,16 +21,36 @@ export function render(block, ctx) {
     img.style.position = 'absolute';
     for (const [k, v] of Object.entries(crop.img)) img.style[k] = v;
   }
-  const src = resolveSrc(block.content, ctx.doc);
+  // #12：脚本来源的图片块读产物（data URL / SVG / 包内资源名）
+  let src = resolveSrc(block.content, ctx.doc);
+  const csrc = getSource(block);
+  let scriptAsset = '';
+  if (csrc.kind === 'script') {
+    const payload = readScriptPayload(ctx?.doc, csrc.output);
+    scriptAsset = imageFromPayload(payload) || '';
+    if (scriptAsset) src = scriptAsset.startsWith('data:') || /^https?:/.test(scriptAsset)
+      ? scriptAsset
+      : resolveSrc({ asset: scriptAsset }, ctx.doc) || scriptAsset;
+  }
   if (src) img.src = src;
   else {
     img.style.display = 'none';
     const tip = document.createElement('div');
-    tip.className = 'hb-img-missing';
-    tip.textContent = `图片缺失：${block.content?.asset || block.content?.src || '(未指定)'}`;
+    const ref = block.content?.asset || block.content?.src || '';
+    // #6：空占位块显示「双击导入图片」；真缺失（有引用但找不到资源）才提示缺失
+    tip.className = ref ? 'hb-img-missing' : 'hb-img-placeholder';
+    tip.textContent = ref ? `图片缺失：${ref}` : '双击导入图片';
     el.appendChild(tip);
   }
   el.appendChild(img);
+  // V5.1 R12：图片外框描边（独立覆盖层，裁剪后仍贴合可见区域）
+  const stroke = block.content?.stroke;
+  if (stroke && typeof stroke === 'object' && stroke.color && Number(stroke.width) > 0) {
+    const ring = document.createElement('div');
+    ring.className = 'hb-img-stroke';
+    ring.style.border = `${Math.max(1, Number(stroke.width))}px ${stroke.style === 'dashed' ? 'dashed' : 'solid'} ${stroke.color}`;
+    el.appendChild(ring);
+  }
   if (ctx?.cropModeId === block.id) {
     const overlay = document.createElement('div');
     overlay.className = 'hb-crop-overlay';

@@ -6,6 +6,7 @@
 // hooks: { getDoc, onMutated(kind), setStatus(text, cls), onRun(name) → {ok, changed, rows, error} }
 
 import { ensureTemplates, BLANK_SCRIPT, uniqueScriptName } from './templates.js';
+import { presetsForBlockType, presetTargetName } from './script-presets.js';
 
 const PY_KW = new Set([
   'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del',
@@ -59,6 +60,7 @@ export function createScriptPanel(hooks = {}) {
   const onMutated = hooks.onMutated || (() => {});
   const setStatus = hooks.setStatus || (() => {});
   const onRun = hooks.onRun || (async () => ({ ok: false, error: '未配置运行回调' }));
+  const getSelectedBlock = hooks.getSelectedBlock || (() => null);
 
   const $ = (id) => document.getElementById(id);
   const drawer = $('script-drawer');
@@ -279,7 +281,7 @@ export function createScriptPanel(hooks = {}) {
   function recordRun(result, name) {
     const label = name || current || dsScript?.value || '(内置图表)';
     if (!result || result.ok === false) {
-      const err = result?.error || '未知错误';
+      const err = result?.error || '（运行失败但未返回错误信息）';
       setRunState('fail', '失败');
       appendOutput(`✗ ${label}：${err}`, 'fail');
       setErrorLine(parseErrorLine(err));
@@ -299,9 +301,21 @@ export function createScriptPanel(hooks = {}) {
     if (!dsScript) return '';
     const scripts = listScripts();
     const want = prefer !== undefined ? prefer : dsScript.value;
-    dsScript.innerHTML = '<option value="">（不使用脚本 · 内置图表）</option>' +
-      scripts.map((n) => `<option value="${escHtml(n)}">${escHtml(n)}</option>`).join('');
-    dsScript.value = (want && scripts.includes(want)) ? want : '';
+    // V5.1 R17/R18：按当前块类型提供预设脚本（图表 / 表格）+ 包内自定义脚本
+    const sel = getSelectedBlock();
+    const presets = presetsForBlockType(sel?.type || '');
+    const presetNames = new Set(presets.map((p) => presetTargetName(p)));
+    const presetOpts = presets.map((p) => {
+      const name = presetTargetName(p);
+      return `<option value="${escHtml(name)}">${escHtml(p.name)}（预设）</option>`;
+    }).join('');
+    const customOpts = scripts.filter((n) => !presetNames.has(n))
+      .map((n) => `<option value="${escHtml(n)}">${escHtml(n)}</option>`).join('');
+    dsScript.innerHTML = '<option value="">（不使用脚本 · 内置渲染）</option>' +
+      (presetOpts ? `<optgroup label="图表脚本预设">${presetOpts}</optgroup>` : '') +
+      (customOpts ? `<optgroup label="包内脚本">${customOpts}</optgroup>` : '');
+    const has = (v) => Array.from(dsScript.options).some((o) => o.value === v);
+    dsScript.value = (want && has(want)) ? want : '';
     renderBindHint();
     return dsScript.value;
   }
@@ -383,7 +397,7 @@ export function createScriptPanel(hooks = {}) {
     }
     recordRun(res, current);
     if (!res || !res.ok) {
-      setEditorStatus(`✗ 运行失败：\n${res?.error || '未知错误'}`, 'fail');
+      setEditorStatus(`✗ 运行失败：\n${res?.error || '（运行失败但未返回错误信息）'}`, 'fail');
       return;
     }
     if (!res.changed) {

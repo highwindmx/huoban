@@ -745,9 +745,19 @@ def _run_script(script_rel: str, cache_path: str, out_path: str, params: dict, b
         raise SidecarError("ENOENT_SOURCE", f"脚本不存在: {script_rel}")
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    # R19：脚本缺少输入数据时也提供合法的空缓存 JSON，避免读取不存在的文件直接崩溃
+    input_path = Path(cache_path) if cache_path else None
+    tmp_input = None
+    if input_path is None or not input_path.exists():
+        import tempfile
+        fd, tmp_name = tempfile.mkstemp(prefix="huoban_input_", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write('{"columns": [], "rows": [], "schema": []}')
+        tmp_input = tmp_name
+        input_path = Path(tmp_name)
     env = os.environ.copy()
     env.update({
-        "HUOBAN_INPUT": str(cache_path or ""),
+        "HUOBAN_INPUT": str(input_path),
         "HUOBAN_OUTPUT": str(out_p),
         "HUOBAN_WIDTH": str(params.get("width") or 1600),
         "HUOBAN_HEIGHT": str(params.get("height") or 900),
@@ -765,11 +775,18 @@ def _run_script(script_rel: str, cache_path: str, out_path: str, params: dict, b
             env=env, capture_output=True, text=True, timeout=RENDER_TIMEOUT, **kw,
         )
     except subprocess.TimeoutExpired:
-        raise SidecarError("SCRIPT_TIMEOUT", f"脚本执行超过 {RENDER_TIMEOUT}s")
+        raise SidecarError("SCRIPT_TIMEOUT", f"脚本执行超过 {RENDER_TIMEOUT}s（{script_rel}）")
+    finally:
+        if tmp_input:
+            try:
+                os.unlink(tmp_input)
+            except OSError:
+                pass
     if proc.returncode != 0:
-        raise SidecarError("SCRIPT_RUNTIME_ERROR", proc.stderr.strip()[:2000] or "脚本执行失败")
+        err = (proc.stderr or "").strip()[:4000] or (proc.stdout or "").strip()[:1000] or "脚本执行失败"
+        raise SidecarError("SCRIPT_RUNTIME_ERROR", err)
     if not out_p.exists():
-        raise SidecarError("SCRIPT_RUNTIME_ERROR", "脚本未生成输出文件")
+        raise SidecarError("SCRIPT_RUNTIME_ERROR", "脚本执行成功但未生成输出文件（请检查 HUOBAN_OUTPUT 写入）")
 
 
 # ---------- pipeline（单进程跑完 ingest → render → data_view） ----------
@@ -872,12 +889,55 @@ def handle_hello(params: dict) -> dict:
     return {"hello": "from sidecar", "who": params.get("who", "?"), "engine": "huoban-sidecar-p3"}
 
 
+def handle_font_subset(params: dict) -> dict:
+    """#15：TTF 子集化——按文本提取所需字形，返回子集 TTF 字节（base64）。
+
+    font_path：本机字体文件路径（绝对路径）；或 font_b64：字体文件的 base64。
+    text：需要保留的字符；extra_chars：额外保留字符。
+    """
+    import base64
+    from fontsubset import subset_ttf
+    text = params.get("text") or ""
+    extra_chars = params.get("extra_chars") or ""
+    font_b64 = params.get("font_b64")
+    if font_b64:
+        raw = base64.b64decode(font_b64)
+    else:
+        font_path = params.get("font_path") or ""
+        if not font_path or not Path(font_path).exists():
+            raise SidecarError("ENOENT_SOURCE", f"字体文件不存在: {font_path}")
+        raw = Path(font_path).read_bytes()
+    out = subset_ttf(raw, text, extra_chars)
+    return {"ok": True, "ttf_b64": base64.b64encode(out).decode("ascii"),
+            "orig_bytes": len(raw), "subset_bytes": len(out)}
+
+
+def handle_run_content(params: dict) -> dict:
+    """#12：通用内容脚本——执行用户脚本，产物写到 output_path 并读回文本。
+
+    脚本从环境变量取 IO：HUOBAN_INPUT（可选缓存 JSON）、HUOBAN_OUTPUT（产物路径）。
+    产物为任意文本（JSON / SVG / 纯文本），原样返回给调用方写入 .hb extras。
+    """
+    script_rel = params.get("script_rel")
+    if not script_rel or not Path(script_rel).exists():
+        raise SidecarError("ENOENT_SOURCE", f"脚本不存在: {script_rel}")
+    out_path = str(params.get("output_rel") or "")
+    if not out_path:
+        raise SidecarError("ENOENT_SOURCE", "未指定输出路径")
+    cache_path = str(params.get("cache_path") or "")
+    _run_script(script_rel, cache_path, out_path, params, params.get("block_type") or "text")
+    raw = Path(out_path).read_text(encoding="utf-8", errors="replace")
+    return {"ok": True, "content": raw, "length": len(raw)}
+
+
 METHODS = {
     "hello": handle_hello,
     "ingest": handle_ingest,
     "data_view": handle_data_view,
     "render": handle_render,
     "pipeline": handle_pipeline,
+    "run_content": handle_run_content,
+    "font_subset": handle_font_subset,
     "export_pptx": handle_export_pptx,
     "import_document": handle_import_document,
 }

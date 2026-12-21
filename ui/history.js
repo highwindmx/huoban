@@ -4,6 +4,13 @@
 // 文档主体（manifest/content/annotations/sources/layout）用 JSON 克隆，忽略 extras 比较签名。
 
 const MAX_DEFAULT = 100;
+const MIN_LIMIT = 20;
+const MAX_LIMIT = 1000;
+function clampLimit(n) {
+  const v = Math.round(Number(n));
+  if (!Number.isFinite(v)) return MAX_DEFAULT;
+  return Math.max(MIN_LIMIT, Math.min(MAX_LIMIT, v));
+}
 
 function stripExtras(doc) {
   if (!doc) return null;
@@ -17,10 +24,11 @@ function cloneJSON(v) {
 }
 
 export function createHistory(opts = {}) {
-  const limit = opts.limit || MAX_DEFAULT;
+  let limit = clampLimit(opts.limit || MAX_DEFAULT);
   const onChange = opts.onChange || (() => {});
   const undoStack = [];
   const redoStack = [];
+  const startedAt = Date.now();
 
   /** 文档签名（不含 extras）：用于判断是否有实际改动、以及是否回到上次保存点 */
   function signature(doc) {
@@ -43,8 +51,8 @@ export function createHistory(opts = {}) {
     if (!before || !docNow) return false;
     const sigNow = signature(docNow);
     if (sigNow === before.sig) return false;
-    undoStack.push({ label, snap: before });
-    if (undoStack.length > limit) undoStack.shift();
+    undoStack.push({ label, snap: before, ts: Date.now() });
+    while (undoStack.length > limit) undoStack.shift();
     redoStack.length = 0;
     onChange();
     return true;
@@ -60,7 +68,7 @@ export function createHistory(opts = {}) {
   function undo(docNow) {
     if (!undoStack.length || !docNow) return null;
     const entry = undoStack.pop();
-    redoStack.push({ label: entry.label, snap: snapshot(docNow) });
+    redoStack.push({ label: entry.label, snap: snapshot(docNow), ts: Date.now() });
     onChange();
     return { doc: restore(entry.snap, docNow), label: entry.label };
   }
@@ -68,7 +76,7 @@ export function createHistory(opts = {}) {
   function redo(docNow) {
     if (!redoStack.length || !docNow) return null;
     const entry = redoStack.pop();
-    undoStack.push({ label: entry.label, snap: snapshot(docNow) });
+    undoStack.push({ label: entry.label, snap: snapshot(docNow), ts: entry.ts || Date.now() });
     onChange();
     return { doc: restore(entry.snap, docNow), label: entry.label };
   }
@@ -86,11 +94,11 @@ export function createHistory(opts = {}) {
   function entries() {
     const U = undoStack.length;
     const R = redoStack.length;
-    const out = [{ index: 0, label: '初始状态', state: true }];
-    for (let i = 0; i < U; i++) out.push({ index: i + 1, label: undoStack[i].label, state: (i + 1) === U });
+    const out = [{ index: 0, label: '初始状态', state: true, ts: startedAt }];
+    for (let i = 0; i < U; i++) out.push({ index: i + 1, label: undoStack[i].label, state: (i + 1) === U, ts: undoStack[i].ts || 0 });
     for (let k = 1; k <= R; k++) {
       const e = redoStack[R - k];
-      out.push({ index: U + k, label: e.label, state: false });
+      out.push({ index: U + k, label: e.label, state: false, ts: e.ts || 0 });
     }
     return { items: out, cursor: U };
   }
@@ -119,9 +127,18 @@ export function createHistory(opts = {}) {
     return doc === docNow ? null : { doc, label };
   }
 
+  function setLimit(n) {
+    limit = clampLimit(n);
+    while (undoStack.length > limit) undoStack.shift();
+    onChange();
+    return limit;
+  }
+
   return {
     signature,
     snapshot,
+    setLimit,
+    getLimit: () => limit,
     record,
     undo,
     redo,

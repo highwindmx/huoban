@@ -1054,6 +1054,8 @@ pub fn presenter_open(app: AppHandle) -> serde_json::Value {
         return serde_json::json!({ "ok": false, "reason": "未检测到第二显示器", "count": count });
     }
     if let Some(win) = app.get_webview_window("presenter") {
+        let _ = win.show();
+        let _ = win.unminimize();
         let _ = win.set_focus();
         return serde_json::json!({ "ok": true, "reused": true, "count": count });
     }
@@ -1087,10 +1089,128 @@ pub fn presenter_update(app: AppHandle, payload: serde_json::Value) -> serde_jso
 #[tauri::command]
 pub fn presenter_close(app: AppHandle) -> serde_json::Value {
     use tauri::Manager;
+    // 先通知副窗自关，再请求关闭；失败时强制 destroy，避免残留空白窗口（V5.1 R5）
+    let _ = app.emit("hb-presenter-exit", serde_json::json!({ "reason": "close" }));
     if let Some(win) = app.get_webview_window("presenter") {
-        let _ = win.close();
+        match win.close() {
+            Ok(()) => serde_json::json!({ "ok": true }),
+            Err(e) => {
+                let d = win.destroy();
+                if let Err(de) = d {
+                    serde_json::json!({ "ok": false, "error": format!("关闭演讲者窗口失败: {e}; destroy 失败: {de}") })
+                } else {
+                    serde_json::json!({ "ok": true, "forced": true })
+                }
+            }
+        }
+    } else {
+        serde_json::json!({ "ok": true })
+    }
+}
+
+
+// ---------- V5.1 R2：多窗口注册表 / 在其他窗口打开 / 合并文档 ----------
+
+use std::sync::{Mutex, OnceLock};
+
+static WINDOW_REG: OnceLock<Mutex<Vec<serde_json::Value>>> = OnceLock::new();
+fn window_reg() -> &'static Mutex<Vec<serde_json::Value>> {
+    WINDOW_REG.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[tauri::command]
+pub fn window_register(label: String, path: String, title: String) -> serde_json::Value {
+    let mut list = window_reg().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = list.iter_mut().find(|x| x.get("label").and_then(|v| v.as_str()) == Some(label.as_str())) {
+        if let Some(o) = item.as_object_mut() {
+            o.insert("path".into(), serde_json::json!(path));
+            o.insert("title".into(), serde_json::json!(title));
+        }
+    } else {
+        list.push(serde_json::json!({ "label": label, "path": path, "title": title }));
     }
     serde_json::json!({ "ok": true })
+}
+
+#[tauri::command]
+pub fn window_unregister(label: String) -> serde_json::Value {
+    let mut list = window_reg().lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|x| x.get("label").and_then(|v| v.as_str()) != Some(label.as_str()));
+    serde_json::json!({ "ok": true })
+}
+
+#[tauri::command]
+pub fn window_list(exclude: String) -> serde_json::Value {
+    let list = window_reg().lock().unwrap_or_else(|e| e.into_inner());
+    let out: Vec<serde_json::Value> = list
+        .iter()
+        .filter(|x| x.get("label").and_then(|v| v.as_str()) != Some(exclude.as_str()))
+        .cloned()
+        .collect();
+    serde_json::json!({ "ok": true, "windows": out })
+}
+
+#[tauri::command]
+pub fn window_boot_doc(label: String) -> serde_json::Value {
+    let mut list = window_reg().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(item) = list.iter_mut().find(|x| x.get("label").and_then(|v| v.as_str()) == Some(label.as_str())) {
+        let pending = item.get("pendingPath").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Some(o) = item.as_object_mut() {
+            o.remove("pendingPath");
+        }
+        return serde_json::json!({ "ok": true, "path": pending });
+    }
+    serde_json::json!({ "ok": true, "path": "" })
+}
+
+#[tauri::command]
+pub fn window_send_doc(app: AppHandle, target_label: String, payload: serde_json::Value) -> serde_json::Value {
+    use tauri::Emitter;
+    match app.emit_to(target_label.as_str(), "hb-open-doc", payload) {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("发送文档失败: {e}") }),
+    }
+}
+
+#[tauri::command]
+pub fn window_focus(target_label: String, app: AppHandle) -> serde_json::Value {
+    use tauri::Manager;
+    if let Some(win) = app.get_webview_window(&target_label) {
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        serde_json::json!({ "ok": true })
+    } else {
+        serde_json::json!({ "ok": false, "error": "窗口不存在" })
+    }
+}
+
+#[tauri::command]
+pub fn doc_open_window(app: AppHandle, path: String) -> serde_json::Value {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let label = format!("doc-win-{}", SEQ.fetch_add(1, Ordering::SeqCst));
+    {
+        let mut list = window_reg().lock().unwrap_or_else(|e| e.into_inner());
+        list.push(serde_json::json!({
+            "label": label, "path": path, "title": "",
+            "pendingPath": path,
+        }));
+    }
+    let builder = tauri::WebviewWindowBuilder::new(
+        &app,
+        &label,
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("活板")
+    .inner_size(1440.0, 900.0);
+    match builder.build() {
+        Ok(_) => serde_json::json!({ "ok": true, "label": label }),
+        Err(e) => {
+            let mut list = window_reg().lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|x| x.get("label").and_then(|v| v.as_str()) != Some(label.as_str()));
+            serde_json::json!({ "ok": false, "error": format!("新建窗口失败: {e}") })
+        }
+    }
 }
 
 // ---------- U6：自绘标题栏开关与窗口控制（仅主窗口） ----------
@@ -1483,6 +1603,285 @@ pub async fn import_document(path: String, kind: String) -> serde_json::Value {
         Ok(Err(e)) => serde_json::json!({ "ok": false, "error": e }),
         Err(e) => serde_json::json!({ "ok": false, "error": format!("导入线程失败：{e}") }),
     }
+}
+
+// ---------- #12：统一内容来源——通用内容脚本 ----------
+
+#[derive(Debug, Serialize)]
+pub struct ContentScriptResult {
+    pub ok: bool,
+    pub document: Option<model::Document>,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+impl ContentScriptResult {
+    fn fail(msg: String) -> Self {
+        ContentScriptResult { ok: false, document: None, output: String::new(), error: Some(msg) }
+    }
+}
+
+/// 执行脚本驱动块的内容脚本：脚本产物原样写入 extras[output]，文本/图片/表格各自解析。
+/// 无数据源要求：可选传 source_id / source_path，脚本可读 HUOBAN_INPUT（无源时为空 JSON）。
+#[tauri::command]
+pub async fn run_content_script(
+    mut document: model::Document,
+    block_id: String,
+    script: String,
+    output: String,
+    source_id: String,
+    _source_path: String,
+) -> ContentScriptResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (script_rel, block_type) = {
+            let mut found = None;
+            for s in &document.content.slides {
+                if let Some(b) = s.blocks.iter().find(|b| b.id == block_id) {
+                    let sc = if script.trim().is_empty() {
+                        b.content.get("source").and_then(|v| v.get("script")).and_then(|v| v.as_str()).unwrap_or("").to_string()
+                    } else { script.clone() };
+                    found = Some((sc, b.block_type.clone()));
+                    break;
+                }
+            }
+            match found { Some(v) => v, None => return ContentScriptResult::fail(format!("找不到块：{block_id}")) }
+        };
+        if script_rel.trim().is_empty() {
+            return ContentScriptResult::fail("该块未绑定内容脚本".to_string());
+        }
+        let Some(script_bytes) = document.extras.get(&script_rel).cloned() else {
+            return ContentScriptResult::fail(format!("脚本不存在：{script_rel}"));
+        };
+        let tmp = std::env::temp_dir().join(format!("huoban_content_{}", uuid::Uuid::new_v4().simple()));
+        if let Err(e) = std::fs::create_dir_all(&tmp) {
+            return ContentScriptResult::fail(format!("创建临时目录失败：{e}"));
+        }
+        let script_file = tmp.join("script.py");
+        if let Err(e) = std::fs::write(&script_file, &script_bytes) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return ContentScriptResult::fail(format!("写入临时脚本失败：{e}"));
+        }
+        let out_file = tmp.join("output.txt");
+        let mut cache_path = String::new();
+        // 可选数据源：找到对应 cache JSON 作为 HUOBAN_INPUT
+        if !source_id.trim().is_empty() {
+            let rel = format!("cache/{source_id}.json");
+            if let Some(bytes) = document.extras.get(&rel).cloned() {
+                let p = tmp.join("input.json");
+                if std::fs::write(&p, bytes).is_ok() {
+                    cache_path = p.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+        let params = serde_json::json!({
+            "script_rel": script_file.to_string_lossy().replace('\\', "/"),
+            "output_rel": out_file.to_string_lossy().replace('\\', "/"),
+            "cache_path": cache_path,
+            "block_type": block_type,
+            "block_id": block_id,
+            "script_name": script_rel,
+        });
+        let out = match sidecar::call("run_content", params) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return ContentScriptResult::fail(format!("运行内容脚本失败：{e}"));
+            }
+        };
+        let raw = match std::fs::read(&out_file) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return ContentScriptResult::fail(format!("读取脚本产物失败：{e}"));
+            }
+        };
+        let out_rel = if output.trim().is_empty() {
+            format!("cache/script-output/{}-{}.json", block_type, block_id)
+        } else { output.trim().to_string() };
+        document.extras.insert(out_rel.clone(), raw);
+        // 同步 content.source.output
+        for s in document.content.slides.iter_mut() {
+            if let Some(b) = s.blocks.iter_mut().find(|b| b.id == block_id) {
+                if let Some(obj) = b.content.as_object_mut() {
+                    let mut src = obj.get("source").cloned().unwrap_or(serde_json::json!({}));
+                    if let Some(m) = src.as_object_mut() {
+                        m.insert("output".to_string(), serde_json::json!(out_rel));
+                    }
+                    obj.insert("source".to_string(), src);
+                }
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        ContentScriptResult { ok: out.get("ok").and_then(|v| v.as_bool()).unwrap_or(true), document: Some(document), output: out_rel, error: None }
+    })
+    .await
+    .unwrap_or_else(|e| ContentScriptResult::fail(format!("执行线程失败：{e}")))
+}
+
+// ---------- #15：字体子集嵌入 ----------
+
+#[derive(Debug, Serialize)]
+pub struct FontSubsetResult {
+    pub ok: bool,
+    pub ttf_base64: String,
+    pub orig_bytes: u64,
+    pub subset_bytes: u64,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn font_subset(font_path: String, text: String, extra_chars: String) -> FontSubsetResult {
+    tauri::async_runtime::spawn_blocking(move || {
+        let params = serde_json::json!({
+            "font_path": font_path,
+            "text": text,
+            "extra_chars": extra_chars,
+        });
+        match sidecar::call("font_subset", params) {
+            Ok(v) if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) => FontSubsetResult {
+                ok: true,
+                ttf_base64: v.get("ttf_b64").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                orig_bytes: v.get("orig_bytes").and_then(|n| n.as_u64()).unwrap_or(0),
+                subset_bytes: v.get("subset_bytes").and_then(|n| n.as_u64()).unwrap_or(0),
+                error: None,
+            },
+            Ok(v) => FontSubsetResult {
+                ok: false, ttf_base64: String::new(), orig_bytes: 0, subset_bytes: 0,
+                error: Some(v.get("error").map(|e| e.to_string()).unwrap_or_else(|| "子集化失败".into())),
+            },
+            Err(e) => FontSubsetResult {
+                ok: false, ttf_base64: String::new(), orig_bytes: 0, subset_bytes: 0,
+                error: Some(e),
+            },
+        }
+    })
+    .await
+    .unwrap_or_else(|e| FontSubsetResult {
+        ok: false, ttf_base64: String::new(), orig_bytes: 0, subset_bytes: 0,
+        error: Some(format!("子集化线程失败：{e}")),
+    })
+}
+
+// R36：枚举系统已安装字体（Windows 读注册表 Fonts 值 + 字体目录；失败回退扫描目录；非 Windows 走 fc-list）
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct SystemFontInfo {
+    pub family: String,
+    pub display_name: String,
+    pub path: String,
+}
+
+fn font_family_from_display(display: &str) -> String {
+    // 注册表项通常形如「Microsoft YaHei & Microsoft YaHei UI (TrueType)」或「微软雅黑 (TrueType)」
+    let mut s = display.trim().to_string();
+    for suffix in ["(TrueType)", "(OpenType)", "(All res)"] {
+        if let Some(pos) = s.rfind(suffix) {
+            s = s[..pos].trim().to_string();
+        }
+    }
+    // 多个变体取首个（去掉 & 后缀）
+    if let Some(pos) = s.find(" & ") {
+        s = s[..pos].trim().to_string();
+    }
+    s
+}
+
+#[cfg(windows)]
+fn collect_system_fonts() -> Vec<SystemFontInfo> {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    let fonts_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C://Windows".to_string());
+    let fonts_dir = PathBuf::from(fonts_dir).join("Fonts");
+    let mut map: BTreeMap<String, SystemFontInfo> = BTreeMap::new();
+    // 1) 注册表：HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts
+    let out = std::process::Command::new("reg")
+        .args(["query", "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let text = String::from_utf8_lossy(&o.stdout);
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with("HKEY_") {
+                    continue;
+                }
+                // 行格式：`Display Name (TrueType)    REG_SZ    filename.ttf`
+                if let Some(pos) = line.find("REG_SZ") {
+                    let display_raw = line[..pos].trim();
+                    let file_raw = line[pos + 6..].trim();
+                    let file = file_raw.trim_end_matches(|c| c == '\r' || c == '\n');
+                    let lower = file.to_ascii_lowercase();
+                    if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
+                        continue;
+                    }
+                    if display_raw.starts_with('@') {
+                        continue; // 竖排变体
+                    }
+                    let family = font_family_from_display(display_raw);
+                    if family.is_empty() || map.contains_key(&family) {
+                        continue;
+                    }
+                    let path = if std::path::Path::new(file).is_absolute() {
+                        file.to_string()
+                    } else {
+                        fonts_dir.join(file).to_string_lossy().to_string()
+                    };
+                    let display_name = font_family_from_display(display_raw);
+                    map.insert(family.clone(), SystemFontInfo { family, display_name, path });
+                }
+            }
+        }
+    }
+    // 2) 用户字体目录 %LOCALAPPDATA%\Microsoft\Windows\Fonts（注册表未列出时补充）
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if !(ext == "ttf" || ext == "otf" || ext == "ttc") { continue; }
+                let stem = p.file_stem().and_then(|e| e.to_str()).unwrap_or("").to_string();
+                if stem.is_empty() || map.contains_key(&stem) { continue; }
+                map.insert(stem.clone(), SystemFontInfo { family: stem.clone(), display_name: stem, path: p.to_string_lossy().to_string() });
+            }
+        }
+    }
+    // 3) 兜底：扫描系统字体目录文件名
+    if map.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(&fonts_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if !(ext == "ttf" || ext == "otf" || ext == "ttc") { continue; }
+                let stem = p.file_stem().and_then(|e| e.to_str()).unwrap_or("").to_string();
+                if stem.is_empty() || map.contains_key(&stem) { continue; }
+                map.insert(stem.clone(), SystemFontInfo { family: stem.clone(), display_name: stem, path: p.to_string_lossy().to_string() });
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
+#[cfg(not(windows))]
+fn collect_system_fonts() -> Vec<SystemFontInfo> {
+    let mut set = std::collections::BTreeSet::new();
+    if let Ok(o) = std::process::Command::new("fc-list").args(["--format=%{family}\n"]).output() {
+        if o.status.success() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                for fam in line.split(',') {
+                    let fam = fam.trim();
+                    if !fam.is_empty() { set.insert(fam.to_string()); }
+                }
+            }
+        }
+    }
+    set.into_iter().map(|f| SystemFontInfo { family: f.clone(), display_name: f, path: String::new() }).collect()
+}
+
+#[tauri::command]
+pub fn list_system_fonts() -> serde_json::Value {
+    let fonts = collect_system_fonts();
+    serde_json::json!({ "ok": true, "fonts": fonts })
 }
 
 #[cfg(test)]
