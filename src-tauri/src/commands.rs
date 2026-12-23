@@ -393,6 +393,7 @@ fn run_pipeline(
         document.sources.sources.push(model::Source {
             id: source_id.to_string(),
             name: String::new(),
+            variable: String::new(),
             source_type: ptype.to_string(),
             path: source_path.to_string(),
             encoding: "utf-8-sig".to_string(),
@@ -601,6 +602,7 @@ pub async fn source_import(
             document.sources.sources.push(model::Source {
                 id: sid.clone(),
                 name: name.trim().to_string(),
+                variable: String::new(),
                 source_type: stype.to_string(),
                 path: path.clone(),
                 encoding: encoding.clone(),
@@ -1086,26 +1088,32 @@ pub fn presenter_update(app: AppHandle, payload: serde_json::Value) -> serde_jso
     serde_json::json!({ "ok": true })
 }
 
+/// 副窗自关入口：由 presenter.html 主动调用，走 Rust 主窗句柄销毁，绕开 WebView2 拒绝 window.close()
 #[tauri::command]
-pub fn presenter_close(app: AppHandle) -> serde_json::Value {
+pub fn presenter_self_close(app: AppHandle) -> serde_json::Value {
+    destroy_presenter(&app, "self_close")
+}
+
+/// 销毁演讲者窗口（统一实现，destroy 失败回退 close）
+pub fn destroy_presenter(app: &AppHandle, reason: &str) -> serde_json::Value {
     use tauri::Manager;
-    // 先通知副窗自关，再请求关闭；失败时强制 destroy，避免残留空白窗口（V5.1 R5）
-    let _ = app.emit("hb-presenter-exit", serde_json::json!({ "reason": "close" }));
+    let _ = app.emit("hb-presenter-exit", serde_json::json!({ "reason": reason }));
     if let Some(win) = app.get_webview_window("presenter") {
-        match win.close() {
+        match win.destroy() {
             Ok(()) => serde_json::json!({ "ok": true }),
-            Err(e) => {
-                let d = win.destroy();
-                if let Err(de) = d {
-                    serde_json::json!({ "ok": false, "error": format!("关闭演讲者窗口失败: {e}; destroy 失败: {de}") })
-                } else {
-                    serde_json::json!({ "ok": true, "forced": true })
-                }
-            }
+            Err(e) => match win.close() {
+                Ok(()) => serde_json::json!({ "ok": true, "fallback_close": true }),
+                Err(ce) => serde_json::json!({ "ok": false, "error": format!("销毁演讲者窗口失败: {e}; close 失败: {ce}") }),
+            },
         }
     } else {
         serde_json::json!({ "ok": true })
     }
+}
+
+#[tauri::command]
+pub fn presenter_close(app: AppHandle) -> serde_json::Value {
+    destroy_presenter(&app, "close")
 }
 
 
@@ -1215,6 +1223,9 @@ pub fn doc_open_window(app: AppHandle, path: String) -> serde_json::Value {
 
 // ---------- U6：自绘标题栏开关与窗口控制（仅主窗口） ----------
 
+use std::sync::atomic::{AtomicBool, Ordering};
+static CUSTOM_TITLEBAR: AtomicBool = AtomicBool::new(false);
+
 /// 开启自绘标题栏时去掉系统装饰；关闭时恢复。（可选实验特性，失败由前端回退）
 #[tauri::command]
 pub fn set_custom_titlebar(app: AppHandle, enabled: bool) -> serde_json::Value {
@@ -1223,8 +1234,30 @@ pub fn set_custom_titlebar(app: AppHandle, enabled: bool) -> serde_json::Value {
         return serde_json::json!({ "ok": false, "error": "主窗口不存在" });
     };
     match win.set_decorations(!enabled) {
-        Ok(()) => serde_json::json!({ "ok": true, "custom": enabled }),
+        Ok(()) => {
+            CUSTOM_TITLEBAR.store(enabled, Ordering::Relaxed);
+            serde_json::json!({ "ok": true, "custom": enabled })
+        }
         Err(e) => serde_json::json!({ "ok": false, "error": format!("切换标题栏失败: {e}") }),
+    }
+}
+
+/// 演示全屏：用 Tauri 原生全屏替代 WebView2 HTML Fullscreen，
+/// 避免按 Esc 退出后系统最小化/最大化/关闭窗格不恢复。
+#[tauri::command]
+pub fn present_fullscreen(app: AppHandle, enabled: bool) -> serde_json::Value {
+    use tauri::Manager;
+    let Some(win) = app.get_webview_window("main") else {
+        return serde_json::json!({ "ok": false, "error": "主窗口不存在" });
+    };
+    match win.set_fullscreen(enabled) {
+        Ok(()) => {
+            if !enabled {
+                let _ = win.set_decorations(!CUSTOM_TITLEBAR.load(Ordering::Relaxed));
+            }
+            serde_json::json!({ "ok": true, "fullscreen": enabled })
+        }
+        Err(e) => serde_json::json!({ "ok": false, "error": format!("切换演示全屏失败: {e}") }),
     }
 }
 
@@ -1621,8 +1654,39 @@ impl ContentScriptResult {
     }
 }
 
+/// 判断 Python 关键字（内嵌表变量名不可用）
+fn is_py_keyword(s: &str) -> bool {
+    matches!(s,
+        "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break" | "class"
+        | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally" | "for" | "from"
+        | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal" | "not" | "or" | "pass"
+        | "raise" | "return" | "try" | "while" | "with" | "yield")
+}
+
+/// 校验/补齐内嵌表变量名：合法且去重；非法或重复按顺序回退 dfN
+fn inline_var_for(src: &model::Source, seq: usize, used: &mut std::collections::HashSet<String>) -> String {
+    let candidate = src.variable.trim();
+    let valid = !candidate.is_empty()
+        && candidate.chars().next().map(|c| c.is_ascii_alphabetic() || c == '_').unwrap_or(false)
+        && candidate.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !is_py_keyword(candidate);
+    if valid && !used.contains(candidate) {
+        used.insert(candidate.to_string());
+        return candidate.to_string();
+    }
+    let mut n = seq.max(1);
+    let mut name = format!("df{n}");
+    while used.contains(&name) {
+        n += 1;
+        name = format!("df{n}");
+    }
+    used.insert(name.clone());
+    name
+}
+
 /// 执行脚本驱动块的内容脚本：脚本产物原样写入 extras[output]，文本/图片/表格各自解析。
 /// 无数据源要求：可选传 source_id / source_path，脚本可读 HUOBAN_INPUT（无源时为空 JSON）。
+/// 块勾选「使用内置数据表」时，把文档内嵌表（type=inline）按变量名传入运行时（pandas.read_csv）。
 #[tauri::command]
 pub async fn run_content_script(
     mut document: model::Document,
@@ -1633,14 +1697,15 @@ pub async fn run_content_script(
     _source_path: String,
 ) -> ContentScriptResult {
     tauri::async_runtime::spawn_blocking(move || {
-        let (script_rel, block_type) = {
+        let (script_rel, block_type, use_inline) = {
             let mut found = None;
             for s in &document.content.slides {
                 if let Some(b) = s.blocks.iter().find(|b| b.id == block_id) {
                     let sc = if script.trim().is_empty() {
                         b.content.get("source").and_then(|v| v.get("script")).and_then(|v| v.as_str()).unwrap_or("").to_string()
                     } else { script.clone() };
-                    found = Some((sc, b.block_type.clone()));
+                    let inline = b.content.get("source").and_then(|v| v.get("useInline")).and_then(|v| v.as_bool()).unwrap_or(false);
+                    found = Some((sc, b.block_type.clone(), inline));
                     break;
                 }
             }
@@ -1673,6 +1738,31 @@ pub async fn run_content_script(
                 }
             }
         }
+        // 使用内置数据表：把全部内嵌表缓存复制到临时目录，按变量名交给 sidecar 读取
+        let mut inline_tables: Vec<serde_json::Value> = Vec::new();
+        if use_inline {
+            let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (i, src) in document.sources.sources.iter().enumerate() {
+                if src.source_type != "inline" {
+                    continue;
+                }
+                let var = inline_var_for(src, i + 1, &mut used);
+                let rel = if src.cache.trim().is_empty() {
+                    format!("cache/{}.json", src.id)
+                } else {
+                    src.cache.trim().to_string()
+                };
+                if let Some(bytes) = document.extras.get(&rel).cloned() {
+                    let p = tmp.join(format!("inline_{var}.json"));
+                    if std::fs::write(&p, bytes).is_ok() {
+                        inline_tables.push(serde_json::json!({
+                            "var": var,
+                            "json_path": p.to_string_lossy().replace('\\', "/"),
+                        }));
+                    }
+                }
+            }
+        }
         let params = serde_json::json!({
             "script_rel": script_file.to_string_lossy().replace('\\', "/"),
             "output_rel": out_file.to_string_lossy().replace('\\', "/"),
@@ -1680,6 +1770,7 @@ pub async fn run_content_script(
             "block_type": block_type,
             "block_id": block_id,
             "script_name": script_rel,
+            "inline_tables": inline_tables,
         });
         let out = match sidecar::call("run_content", params) {
             Ok(v) => v,
@@ -1786,53 +1877,78 @@ fn font_family_from_display(display: &str) -> String {
     s
 }
 
+/// 直接枚举注册表 Fonts 键（RegEnumValueW，UTF-16 原生名称）：
+/// 不走 reg.exe 子进程，既消除启动时主线程阻塞，也避免 OEM 代码页把中文名解成乱码。
+#[cfg(windows)]
+fn registry_font_entries() -> Vec<(String, String)> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let sub: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts\0".encode_utf16().collect();
+    let mut key = HKEY(std::ptr::null_mut());
+    unsafe {
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, windows::core::PCWSTR(sub.as_ptr()), None, KEY_READ, &mut key).0 != 0 {
+            return out;
+        }
+        let mut idx = 0u32;
+        let mut name_buf = vec![0u16; 512];
+        let mut data_buf = vec![0u16; 2048];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = (data_buf.len() * 2) as u32;
+            let mut ty: u32 = 0;
+            let rc = RegEnumValueW(
+                key, idx,
+                Some(PWSTR(name_buf.as_mut_ptr())), &mut name_len,
+                None, Some(&mut ty),
+                Some(data_buf.as_mut_ptr() as *mut u8), Some(&mut data_len),
+            );
+            if rc.0 != 0 { break; } // ERROR_NO_MORE_ITEMS
+            idx += 1;
+            if ty != 1 && ty != 2 { continue; } // 仅 REG_SZ / REG_EXPAND_SZ
+            let name_s = String::from_utf16_lossy(&name_buf[..(name_len as usize).min(name_buf.len())]);
+            let words = ((data_len as usize) / 2).min(data_buf.len());
+            let file_s = String::from_utf16_lossy(&data_buf[..words]);
+            let file_s = file_s.trim_end_matches('\0').trim().to_string();
+            if !name_s.is_empty() && !file_s.is_empty() { out.push((name_s, file_s)); }
+        }
+        let _ = RegCloseKey(key);
+    }
+    out
+}
+
 #[cfg(windows)]
 fn collect_system_fonts() -> Vec<SystemFontInfo> {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    let fonts_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C://Windows".to_string());
+    let fonts_dir = std::env::var("WINDIR").unwrap_or_else(|_| "C:/Windows".to_string());
     let fonts_dir = PathBuf::from(fonts_dir).join("Fonts");
     let mut map: BTreeMap<String, SystemFontInfo> = BTreeMap::new();
-    // 1) 注册表：HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts
-    let out = std::process::Command::new("reg")
-        .args(["query", "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let text = String::from_utf8_lossy(&o.stdout);
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with("HKEY_") {
-                    continue;
-                }
-                // 行格式：`Display Name (TrueType)    REG_SZ    filename.ttf`
-                if let Some(pos) = line.find("REG_SZ") {
-                    let display_raw = line[..pos].trim();
-                    let file_raw = line[pos + 6..].trim();
-                    let file = file_raw.trim_end_matches(|c| c == '\r' || c == '\n');
-                    let lower = file.to_ascii_lowercase();
-                    if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
-                        continue;
-                    }
-                    if display_raw.starts_with('@') {
-                        continue; // 竖排变体
-                    }
-                    let family = font_family_from_display(display_raw);
-                    if family.is_empty() || map.contains_key(&family) {
-                        continue;
-                    }
-                    let path = if std::path::Path::new(file).is_absolute() {
-                        file.to_string()
-                    } else {
-                        fonts_dir.join(file).to_string_lossy().to_string()
-                    };
-                    let display_name = font_family_from_display(display_raw);
-                    map.insert(family.clone(), SystemFontInfo { family, display_name, path });
-                }
-            }
+    // 1) 注册表：HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts（UTF-16 直读，中文名不乱码）
+    for (display_raw, file_raw) in registry_font_entries() {
+        let file = file_raw.trim();
+        let lower = file.to_ascii_lowercase();
+        if !(lower.ends_with(".ttf") || lower.ends_with(".otf") || lower.ends_with(".ttc")) {
+            continue;
         }
+        if display_raw.starts_with('@') {
+            continue; // 竖排变体
+        }
+        let family = font_family_from_display(&display_raw);
+        if family.is_empty() || map.contains_key(&family) {
+            continue;
+        }
+        let path = if std::path::Path::new(file).is_absolute() {
+            file.to_string()
+        } else {
+            fonts_dir.join(file).to_string_lossy().to_string()
+        };
+        let display_name = font_family_from_display(&display_raw);
+        map.insert(family.clone(), SystemFontInfo { family, display_name, path });
     }
-    // 2) 用户字体目录 %LOCALAPPDATA%\Microsoft\Windows\Fonts（注册表未列出时补充）
+    // 2) 用户字体目录 %LOCALAPPDATA%\\Microsoft\\Windows\\Fonts（注册表未列出时补充）
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts");
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -1878,10 +1994,20 @@ fn collect_system_fonts() -> Vec<SystemFontInfo> {
     set.into_iter().map(|f| SystemFontInfo { family: f.clone(), display_name: f, path: String::new() }).collect()
 }
 
+static SYSTEM_FONTS_CACHE: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+
+/// 异步 + 后台线程枚举 + 进程内缓存：首次调用不阻塞 Tauri 主线程（窗口可立即交互）。
 #[tauri::command]
-pub fn list_system_fonts() -> serde_json::Value {
-    let fonts = collect_system_fonts();
-    serde_json::json!({ "ok": true, "fonts": fonts })
+pub async fn list_system_fonts() -> serde_json::Value {
+    if let Some(cached) = SYSTEM_FONTS_CACHE.get() {
+        return cached.clone();
+    }
+    let fonts = tauri::async_runtime::spawn_blocking(collect_system_fonts)
+        .await
+        .unwrap_or_default();
+    let value = serde_json::json!({ "ok": true, "fonts": fonts });
+    let _ = SYSTEM_FONTS_CACHE.set(value.clone());
+    value
 }
 
 #[cfg(test)]

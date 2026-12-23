@@ -8,6 +8,7 @@ import { buildCitationIndex } from '../references.js';
 import { masterBackground, emptyPlaceholders } from '../layouts.js';
 import { pageSizeOf, isA4 } from '../deck.js';
 import { getReview } from '../review.js';
+import { renderInkLayer } from '../ink.js';
 
 export const BASE_W = 1920;
 export const BASE_H = 1080;
@@ -148,6 +149,10 @@ export function createCanvas(host, opts = {}) {
         slide.appendChild(hint);
       }
     }
+    // 审阅画笔：手写批注层（编辑态、演示/导出共用同一份 slide.ink）
+    if (doc) {
+      try { renderInkLayer(slide, doc, s); } catch (_) { /* 笔迹异常不影响画布渲染 */ }
+    }
     // V5.1 R35：批注气泡/定位针（仅编辑态；隐藏由 body.comments-hidden 控制）
     if (opts.editable !== false && doc && !s.hidden) {
       let comments = [];
@@ -187,8 +192,8 @@ export function createCanvas(host, opts = {}) {
           bubble.dataset.blockId = c.blockId || '';
           bubble.style.left = `${x * 100}%`;
           bubble.style.top = `${y * 100}%`;
-          const txt = String(c.text || '').replace(/\s+/g, ' ').slice(0, 48);
-          bubble.innerHTML = `<b>${(c.author || '我').replace(/[<>&]/g, '')}</b><span>${txt.replace(/[<>&]/g, '')}${String(c.text || '').length > 48 ? '…' : ''}</span>`;
+          const txt = String(c.text || '').replace(/\s+/g, ' ').slice(0, 84);
+          bubble.innerHTML = `<b>${(c.author || '我').replace(/[<>&]/g, '')}</b><span>${txt.replace(/[<>&]/g, '')}${String(c.text || '').length > 84 ? '…' : ''}</span>`;
           layer.appendChild(bubble);
         }
         slide.appendChild(layer);

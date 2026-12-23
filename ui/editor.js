@@ -3,15 +3,16 @@
 // - 拖拽：多选整体移动；拖出画布仍可见；吸附到画布/其他块的边与中线（8px 屏幕阈值，Alt 临时关闭）
 // - 缩放：8 向手柄（四角 + 四边中点），角手柄 Shift 锁比例；最小 2%
 // - 就地编辑：双击文本类块进入 contenteditable；IME 组合期间的 Enter/Esc 不提交/不取消
-//   · text / header / footer / caption：单行，Enter 提交、Esc 取消
-//   · refs：多行（plaintext-only），Ctrl+Enter 或失焦提交、Esc 取消
+//   · text：多行，Enter 换行、Ctrl+Enter 或失焦提交、Esc 取消
+//   · refs：多行（plaintext-only），Enter 换行、Ctrl+Enter 或失焦提交、Esc 取消
+//   · header / footer / caption：单行，Enter 提交、Esc 取消
 // - 选中态：.selected（全部选中）+ .primary（主选中，挂 8 手柄）；多选显示虚线包围框
 // - 渲染后由编辑器 refreshSelection() 重新贴回选中态（canvas onAfterRender 调用）
 
-import { applyRect } from './render/blocks/text.js';
+import { applyRect, renderTextInner } from './render/blocks/text.js';
 import { commitEdit } from './render/blocks/index.js';
 import { BASE_W, BASE_H } from './render/canvas.js';
-import { hasRuns, normalizeRuns, runsToContent, applyMarkRange, clearMarksRange, clearMarkKeysRange, plainText, renderRunsInto, selectionOffsets, restoreSelection } from './runs.js';
+import { hasRuns, normalizeRuns, runsToContent, applyMarkRange, setMarkRange, clearMarksRange, clearMarkKeysRange, plainText, compactRuns, selectionOffsets, restoreSelection } from './runs.js';
 import { applyBlockTransform, transformGroupChildren, snapAngle, angleBetween } from './render/blocks/geometry.js';
 
 const HANDLE_DIRS = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -36,7 +37,22 @@ export function createEditor(canvas, hooks = {}) {
   let marquee = null;    // { startX, startY, base, active }
   let marqueeEl = null;
   let editingId = null;
+  let finishEditing = null;
+  let pendingSel = null;      // 编辑失焦后暂存的文字选区，供功能区/迷你工具栏对选区设色/字体/字号
   let notifiedKey = null;
+
+  function clearPendingSel() { pendingSel = null; }
+  function endActiveEdit() {
+    if (!editingId) return;
+    const fn = finishEditing;
+    if (fn) fn();
+    else {
+      const inner = blockEl(editingId)?.querySelector('.hb-text-inner');
+      if (inner?.isContentEditable) inner.blur();
+    }
+    editingId = null;
+    finishEditing = null;
+  }
 
   function getDoc() { return canvasDoc; }
 
@@ -134,6 +150,8 @@ export function createEditor(canvas, hooks = {}) {
     drag = null;
     marquee = null;
     editingId = null;
+    finishEditing = null;
+    clearPendingSel();
     removeMarqueeEl();
     notifiedKey = null;
     notifySelect(true);
@@ -147,6 +165,8 @@ export function createEditor(canvas, hooks = {}) {
   // ---------- 选择 API ----------
   function selectBlock(id) {
     if (!findBlock(id)) return false;
+    endActiveEdit();
+    clearPendingSel();
     selectedIds = [id];
     primaryId = id;
     syncSelectionDom();
@@ -155,6 +175,8 @@ export function createEditor(canvas, hooks = {}) {
   }
 
   function selectMany(ids) {
+    endActiveEdit();
+    clearPendingSel();
     const valid = new Set(currentBlocks().map((b) => b.id));
     const next = [];
     for (const id of ids || []) if (valid.has(id) && !next.includes(id)) next.push(id);
@@ -166,6 +188,8 @@ export function createEditor(canvas, hooks = {}) {
   }
 
   function clearSelection() {
+    endActiveEdit();
+    clearPendingSel();
     if (!selectedIds.length) return;
     selectedIds = [];
     primaryId = null;
@@ -268,6 +292,8 @@ export function createEditor(canvas, hooks = {}) {
   function onPointerDown(e) {
     if (e.button !== 0) return;
     if (e.target.closest(INTERACTIVE_SEL)) return; // R1：让按钮/占位/表单自己处理点击，不进入框选或拖拽
+    endActiveEdit(); // 点击其他块 / 空白处时先收尾旧编辑，避免旧块残留可编辑
+    clearPendingSel();
     if (marquee) { marquee = null; removeMarqueeEl(); }
     const handle = e.target.closest('.hb-resize');
     const rotateHandle = e.target.closest('.hb-rotate');
@@ -573,8 +599,66 @@ export function createEditor(canvas, hooks = {}) {
   slide.addEventListener('pointerup', onPointerUp);
   slide.addEventListener('pointercancel', onPointerUp);
 
+  /** 在当前光标处插入换行（<br>），保持光标在换行之后；供多行文本块 Enter 使用。
+   *  行尾插入时补一个占位 <br>：否则序列化会把单个行尾 <br> 当占位符忽略，Enter 后立即提交会丢换行。 */
+  function insertLineBreakAtCaret(inner) {
+    const sel = window.getSelection && window.getSelection();
+    let range = null;
+    if (sel && sel.rangeCount) {
+      const r0 = sel.getRangeAt(0);
+      if (!inner || inner.contains(r0.commonAncestorContainer)) range = r0;
+    }
+    if (!range) {
+      if (!inner) return false;
+      const tail = document.createElement('br');
+      inner.appendChild(tail);
+      const ph0 = document.createElement('br');
+      inner.appendChild(ph0);
+      if (sel) {
+        const caret0 = document.createRange();
+        caret0.setStartBefore(ph0);
+        caret0.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(caret0);
+      }
+      return true;
+    }
+    if (!range.collapsed) range.deleteContents();
+    const br = document.createElement('br');
+    range.insertNode(br);
+    // 判断 br 之后是否还有实际内容（文本或元素）；没有则属于「行尾换行」，补占位 <br>
+    let hasAfter = false;
+    for (let n = br.nextSibling; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && n.nodeValue) { hasAfter = true; break; }
+      if (n.nodeType === 1) { hasAfter = true; break; }
+    }
+    if (!hasAfter && br.parentNode) {
+      const ph = document.createElement('br');
+      br.parentNode.insertBefore(ph, br.nextSibling);
+      if (sel) {
+        const caret = document.createRange();
+        caret.setStartBefore(ph);
+        caret.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(caret);
+      }
+      return true;
+    }
+    if (sel) {
+      const after = document.createRange();
+      after.setStartAfter(br);
+      after.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(after);
+    }
+    return true;
+  }
+
   // ---------- 就地编辑（IME 保护） ----------
   function startEditing(id) {
+    // 切换编辑目标前先提交旧块，保证任一时刻至多一个内容可编辑块
+    endActiveEdit();
+    clearPendingSel();
     const el = blockEl(id);
     const block = findBlock(id);
     if (!el || !block || block.locked) return false;
@@ -589,15 +673,18 @@ export function createEditor(canvas, hooks = {}) {
     editingId = id;
     onBeginChange();
 
-    const multiline = block.type === 'refs';
+    const multiline = block.type === 'refs' || block.type === 'text';
     const origHTML = inner.innerHTML;
-    if (hasRuns(block.content)) {
-      renderRunsInto(inner, normalizeRuns(block.content), canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
+    const isListBlock = block.content?.list === 'bullet' || block.content?.list === 'number';
+    if (hasRuns(block.content) || isListBlock) {
+      renderTextInner(inner, block.content, canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
     } else if (inner.dataset.raw !== undefined) {
       inner.textContent = inner.dataset.raw;
     }
 
-    inner.contentEditable = multiline ? 'plaintext-only' : 'true';
+    inner.contentEditable = multiline
+      ? (block.type === 'refs' ? 'plaintext-only' : 'true')
+      : 'true';
     inner.spellcheck = false;
     inner.focus();
     const sel = window.getSelection && window.getSelection();
@@ -635,14 +722,19 @@ export function createEditor(canvas, hooks = {}) {
         inner.blur();
         return;
       }
-      if (!multiline && ev.key === 'Enter' && !ev.shiftKey) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        inner.blur();
-      } else if (multiline && ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey)) {
-        ev.preventDefault();
-        ev.stopPropagation();
-        inner.blur();
+      if (ev.key === 'Enter') {
+        const commitKey = multiline ? (ev.ctrlKey || ev.metaKey) : true;
+        if (commitKey && !ev.shiftKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          inner.blur();
+          return;
+        }
+        if (multiline) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          insertLineBreakAtCaret(inner);
+        }
       }
     };
     const finish = () => {
@@ -654,15 +746,20 @@ export function createEditor(canvas, hooks = {}) {
       inner.removeEventListener('compositionend', onCompEnd);
       inner.contentEditable = 'false';
       editingId = null;
+      finishEditing = null;
       if (cancelled) {
         inner.innerHTML = origHTML;
         onCancelChange();
         return;
       }
+      // 暂存文字选区：点到功能区下拉/色块会先令 contenteditable 失焦，随后 change 仍可作用于选区
+      const sel0 = selectionOffsets(inner);
+      if (sel0 && sel0.end > sel0.start) pendingSel = { id, start: sel0.start, end: sel0.end, at: Date.now() };
       commitEdit(block, el, canvas.getCtx ? canvas.getCtx() : {});
       onDirty('text');
       onChange('text', id);
     };
+    finishEditing = finish;
     inner.addEventListener('compositionstart', onCompStart);
     inner.addEventListener('compositionend', onCompEnd);
     inner.addEventListener('keydown', onKey);
@@ -682,6 +779,7 @@ export function createEditor(canvas, hooks = {}) {
       return;
     }
     if (inner.isContentEditable) return;
+    if (inner.dataset.readonly === '1') { onDblClickBlock(block.type, block, el); return; }
     startEditing(id);
   });
 
@@ -702,11 +800,12 @@ export function createEditor(canvas, hooks = {}) {
     if (!inner || !inner.isContentEditable || !block) return false;
     const sel = selectionOffsets(inner);
     if (!sel) return false;
+    if (clear && sel.end <= sel.start) return false; // 仅清除选中文字的格式，不整块清空
     const base = normalizeRuns(block.content);
     const runs = clear ? clearMarksRange(base, sel.start, sel.end)
       : applyMarkRange(base, sel.start, sel.end, mark);
     block.content = runsToContent(block.content, runs);
-    renderRunsInto(inner, normalizeRuns(block.content), canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
+    renderTextInner(inner, block.content, canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
     restoreSelection(inner, sel.start, sel.end);
     onDirty('format');
     return true;
@@ -749,8 +848,77 @@ export function createEditor(canvas, hooks = {}) {
     const text0 = String(block.content.text ?? '');
     if (text0 && !plainText(runs)) return false;
     block.content = runsToContent(block.content, runs);
-    renderRunsInto(inner, normalizeRuns(block.content), canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
+    renderTextInner(inner, block.content, canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
     if (sel) restoreSelection(inner, sel.start, sel.end);
+    onDirty('format');
+    return true;
+  }
+
+  /** 取走失焦后暂存的文字选区（仅短时间内、目标块仍存在且有效） */
+  function consumePendingSelection(maxAgeMs = 8000) {
+    const p = pendingSel;
+    pendingSel = null;
+    if (!p || Date.now() - p.at > maxAgeMs) return null;
+    const b = findBlock(p.id);
+    if (!b || b.type !== 'text' || b.locked) return null;
+    const len = plainText(normalizeRuns(b.content)).length;
+    if (p.start < 0 || p.end > len || p.start >= p.end) return null;
+    return { id: p.id, start: p.start, end: p.end };
+  }
+
+  /** 直接对暂存选区写 runs（不进入 contenteditable），供下拉/色块失焦后的行内格式化 */
+  function applyInlineMarkRange(range, mark = null, opts = {}) {
+    if (!range?.id) return false;
+    const block = findBlock(range.id);
+    if (!block || block.type !== 'text' || block.locked) return false;
+    const base = normalizeRuns(block.content);
+    const text = plainText(base);
+    const s = Math.max(0, Math.min(text.length, range.start));
+    const e = Math.max(s, Math.min(text.length, range.end));
+    if (s === e) return false;
+    let runs = opts.clearKeys ? clearMarkKeysRange(base, s, e, opts.clearKeys) : base;
+    if (opts.clear) runs = clearMarksRange(runs, s, e);
+    else if (opts.set) runs = setMarkRange(runs, s, e, mark);
+    else if (mark) runs = applyMarkRange(runs, s, e, mark);
+    if (text && !plainText(runs)) return false;
+    block.content = runsToContent(block.content, runs);
+    return true;
+  }
+
+  function bumpInlineSizeRange(range, delta, fallbackPx = 38) {
+    const block = findBlock(range?.id);
+    if (!block || block.type !== 'text' || block.locked) return false;
+    const base = normalizeRuns(block.content);
+    const chars = [];
+    for (const r of base) {
+      const t = String(r.t ?? '');
+      for (let i = 0; i < t.length; i++) chars.push({ ch: t[i], m: r.m ? { ...r.m } : {} });
+    }
+    const lo = Math.max(0, range.start), hi = Math.min(chars.length, range.end);
+    if (lo >= hi) return false;
+    for (let i = lo; i < hi; i++) {
+      const cur = Number(chars[i].m.size) > 0 ? Number(chars[i].m.size) : (Number(fallbackPx) || 38);
+      chars[i].m.size = Math.max(8, Math.min(400, Math.round(cur + delta)));
+    }
+    const out = chars.map((c) => (Object.keys(c.m).length ? { t: c.ch, m: c.m } : { t: c.ch }));
+    const runs = compactRuns(out);
+    if (!plainText(runs)) return false;
+    block.content = runsToContent(block.content, runs);
+    return true;
+  }
+
+  /** 加大 / 减小所选文字字号（按选区已有 size 或块默认 px 步进，保留其他行内标记）。 */
+  function bumpInlineSize(delta, fallbackPx = 38) {
+    if (!editingId) return false;
+    const el = blockEl(editingId);
+    const inner = el?.querySelector('.hb-text-inner');
+    const block = findBlock(editingId);
+    if (!inner || !inner.isContentEditable || !block) return false;
+    const sel = selectionOffsets(inner);
+    if (!sel || sel.end <= sel.start) return false;
+    if (!bumpInlineSizeRange({ id: editingId, start: sel.start, end: sel.end }, delta, fallbackPx)) return false;
+    renderTextInner(inner, block.content, canvas.getCtx ? canvas.getCtx() : {}, { edit: true });
+    restoreSelection(inner, sel.start, sel.end);
     onDirty('format');
     return true;
   }
@@ -815,6 +983,11 @@ export function createEditor(canvas, hooks = {}) {
     editBlock,
     applyInlineMark,
     setInlineMarkKey,
+    bumpInlineSize,
+    consumePendingSelection,
+    applyInlineMarkRange,
+    bumpInlineSizeRange,
+    finishEditing: endActiveEdit,
     startEditing,
     deleteSelected,
     nudgeSelected,

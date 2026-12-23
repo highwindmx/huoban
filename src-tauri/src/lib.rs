@@ -34,6 +34,8 @@ pub fn run() {
             commands::presenter_open,
             commands::presenter_update,
             commands::presenter_close,
+            commands::presenter_self_close,
+            commands::present_fullscreen,
             commands::window_register,
             commands::window_unregister,
             commands::window_list,
@@ -58,18 +60,39 @@ pub fn run() {
             commands::zotero_local_fetch,
             commands::import_document,
         ])
-        .setup(|_app| {
+        .setup(|app| {
             // 默认不再自动打开 devtools：启动即开 devtools 会造成首屏明显卡顿。
             // 需要时设环境变量 HUOBAN_DEVTOOLS=1 再启动。
             #[cfg(debug_assertions)]
             if std::env::var("HUOBAN_DEVTOOLS").ok().as_deref() == Some("1") {
                 use tauri::Manager;
-                if let Some(window) = _app.get_webview_window("main") {
+                if let Some(window) = app.get_webview_window("main") {
                     window.open_devtools();
                 }
             }
-            let _ = _app;
+            // 退出事件由 Rust 侧直接兜底销毁副窗，不再依赖副窗 JS 能否自关
+            use tauri::Listener;
+            let handle = app.handle().clone();
+            let _ = app.listen("hb-presenter-exit", move |_| {
+                use tauri::Manager;
+                if let Some(p) = handle.get_webview_window("presenter") {
+                    let _ = p.destroy();
+                }
+            });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            use tauri::{Emitter, Manager};
+            if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == "presenter" {
+                    let _ = window.app_handle().emit("hb-presenter-closed", serde_json::json!({ "reason": "destroyed" }));
+                } else if window.label() == "main" {
+                    // 主窗关闭时一并销毁演讲者副窗，避免残留孤立窗口
+                    if let Some(p) = window.app_handle().get_webview_window("presenter") {
+                        let _ = p.destroy();
+                    }
+                }
+            }
         })
         .run(tauri::generate_context!())
         .expect("error while running 活板");

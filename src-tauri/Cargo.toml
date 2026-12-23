@@ -1,6 +1,6 @@
 [package]
 name = "huoban"
-version = "0.0.3"
+version = "0.0.4"
 description = "活板 - 数据看板文档格式与解析展示软件"
 authors = ["maokk"]
 edition = "2021"
@@ -26,4 +26,4 @@ notify = "9"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry"] }

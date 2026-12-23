@@ -67,7 +67,7 @@
   </div>
 <script>
 (function () {
-  var lastCur = null, lastNext = null;
+  var lastCur = null, lastNext = null, lastSession = null;
   var lastStateAt = 0, connected = false, closing = false;
   var statusEl = document.getElementById('pv-status');
   var statusText = document.getElementById('pv-status-text');
@@ -76,11 +76,41 @@
     if (msg) { statusEl.hidden = false; if (statusText) statusText.textContent = msg; }
     else statusEl.hidden = true;
   }
+  function fallbackClose() {
+    // WebView2 副窗不允许脚本 window.close()：逐级回退 Tauri 窗口 API
+    try {
+      var w = (window.__TAURI__ && window.__TAURI__.window && window.__TAURI__.window.getCurrentWindow)
+        ? window.__TAURI__.window.getCurrentWindow() : null;
+      if (w && w.destroy) {
+        Promise.resolve(w.destroy()).catch(function () {
+          try {
+            if (w.close) { Promise.resolve(w.close()).catch(function () { setStatus('关闭失败：请退出主窗口演示'); }); }
+            else setStatus('关闭失败：请退出主窗口演示');
+          } catch (_) { setStatus('关闭失败：请退出主窗口演示'); }
+        });
+        return;
+      }
+      if (w && w.close) { Promise.resolve(w.close()).catch(function () {}); return; }
+    } catch (_) {}
+    try { window.close(); } catch (_) {}
+  }
   function selfClose(reason) {
     if (closing) return;
     closing = true;
     setStatus(reason || '正在关闭演讲者窗口…');
-    try { window.close(); } catch (_) {}
+    // 首选 Rust 命令销毁自身（绕开 WebView2 对 window.close() 的限制与 JS 权限竞争）
+    try {
+      if (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke) {
+        Promise.resolve(window.__TAURI__.core.invoke('presenter_self_close'))
+          .catch(function () { fallbackClose(); });
+        return;
+      }
+    } catch (_) {}
+    fallbackClose();
+  }
+  function emitExit() {
+    emit('exit');
+    setTimeout(function () { if (!closing) selfClose('已关闭演讲者窗口'); }, 600);
   }
   function fit() {
     ['.pv-current .pv-stage', '.pv-next .pv-stage'].forEach(function (sel) {
@@ -93,6 +123,8 @@
   }
   function apply(st) {
     if (!st) return;
+    // 仅在新的演示会话开始时解除关闭标志；关闭进行中来的残留状态不得把 closing 重置
+    if (st.session !== lastSession) { lastSession = st.session; closing = false; }
     connected = true;
     lastStateAt = Date.now();
     setStatus('');
@@ -120,13 +152,14 @@
     var b = e.target.closest('button[data-act]');
     if (b) {
       if (b.dataset.act === 'close') { selfClose('已关闭演讲者窗口'); return; }
+      if (b.dataset.act === 'exit') { emitExit(); return; }
       emit(b.dataset.act);
       return;
     }
     if (e.target && e.target.id === 'pv-close-win') selfClose('已关闭演讲者窗口');
   });
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') { e.preventDefault(); emit('exit'); }
+    if (e.key === 'Escape') { e.preventDefault(); emitExit(); }
   });
   window.addEventListener('resize', fit);
   fit();

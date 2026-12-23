@@ -22,7 +22,7 @@ MAX_MEMBER_BYTES = 40 * 1024 * 1024
 MAX_TOTAL_BYTES = 200 * 1024 * 1024
 MAX_PPTX_SLIDES = 200
 MAX_DOCX_PAGES = 200
-APP_VERSION = "0.0.3"
+APP_VERSION = "0.0.4"
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"}
 

@@ -19,37 +19,10 @@ export const TEMPLATE_META = [
   { id: 'table_blank', name: '表格 · 透传骨架', file: 'templates/table_blank.py', kind: 'table', desc: '最小骨架：读入数据并原样输出 table JSON' },
 ];
 
-/** 新建空白脚本时的起始内容（保持可运行：读 cache 写一个最小 SVG）。 */
+/** 新建空白脚本时的起始内容（默认空白，仅注释提示；勾选内置数据表时由调用方追加变量注释）。 */
 export const BLANK_SCRIPT = `# 活板脚本 · 空白模板
-# 可用环境变量：HUOBAN_INPUT（数据缓存 JSON）/ HUOBAN_OUTPUT（输出 SVG 路径）
-#   HUOBAN_WIDTH / HUOBAN_HEIGHT / HUOBAN_TITLE /
-#   HUOBAN_LABEL_COLUMN / HUOBAN_VALUE_COLUMN
-import json
-import os
-from xml.sax.saxutils import escape
-
-W = int(os.environ.get("HUOBAN_WIDTH") or 1600)
-H = int(os.environ.get("HUOBAN_HEIGHT") or 900)
-with open(os.environ["HUOBAN_INPUT"], encoding="utf-8") as f:
-    cache = json.load(f)
-
-columns = cache.get("columns", [])
-rows = cache.get("rows", [])
-
-svg = (
-    f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">'
-    '<rect width="100%" height="100%" fill="#fff"/>'
-    f'<text x="{W / 2}" y="{H / 2}" font-size="40" font-family="sans-serif" text-anchor="middle" '
-    f'fill="#57606A">{escape(os.environ.get("HUOBAN_TITLE") or "空白脚本")}</text>'
-    f'<text x="{W / 2}" y="{H / 2 + 56}" font-size="24" font-family="sans-serif" text-anchor="middle" '
-    f'fill="#8C959F">{len(rows)} 行 · 列：{escape("、".join(columns))}</text>'
-    '</svg>'
-)
-
-out_path = os.environ["HUOBAN_OUTPUT"]
-os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-with open(out_path, "w", encoding="utf-8") as f:
-    f.write(svg)
+# 环境变量：HUOBAN_OUTPUT 为产物路径（必写）；HUOBAN_INPUT 为外部数据缓存 JSON
+# 示例（文本块）：json.dump({"text": "内容"}, open(os.environ["HUOBAN_OUTPUT"], "w", encoding="utf-8"))
 `;
 
 let templatesCache = null;

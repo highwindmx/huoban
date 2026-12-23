@@ -9,6 +9,7 @@ import { compileTemplate } from './render/blocks/layout-common.js';
 import { captionOrdinal } from './render/blocks/caption.js';
 import { renderBlock } from './render/blocks/index.js';
 import { renderAnnotations } from './render/annotation.js';
+import { inkSvgMarkup, renderInkLayer } from './ink.js';
 import { resolveTextColor } from './render/blocks/text.js';
 import { getTableData, formatCellValue } from './table-model.js';
 import { resolveTheme, hexNoHash, fontFace } from './theme.js';
@@ -69,7 +70,7 @@ function svgIntrinsicSize(text) {
   return { w: wm ? Number(wm[1]) : 1600, h: hm ? Number(hm[1]) : 900 };
 }
 
-async function rasterizeSvgText(text) {
+async function rasterizeSvgText(text, opts = {}) {
   const { w, h } = svgIntrinsicSize(text);
   // 适当放大一倍左右，PPT 里放大查看仍清晰；控制在 1920 宽以内避免包过大
   const scale = Math.min(2, Math.max(1, 1920 / w));
@@ -83,8 +84,10 @@ async function rasterizeSvgText(text) {
   canvas.width = cw;
   canvas.height = ch;
   const g = canvas.getContext('2d');
-  g.fillStyle = '#FFFFFF';
-  g.fillRect(0, 0, cw, ch);
+  if (opts.background !== false) {
+    g.fillStyle = '#FFFFFF';
+    g.fillRect(0, 0, cw, ch);
+  }
   g.drawImage(img, 0, 0, cw, ch);
   return canvas.toDataURL('image/png');
 }
@@ -155,6 +158,16 @@ export async function buildPptxModel(doc, dataView, opts = {}) {
         });
       }
     }
+    // 审阅画笔：按页栅格化为透明 PNG 叠在块上方
+    if (Array.isArray(slide.ink) && slide.ink.length) {
+      try {
+        const svg = inkSvgMarkup(doc, slide);
+        if (svg) {
+          const png = await rasterizeSvgText(svg, { background: false });
+          if (png) blocks.push({ kind: 'image', rect: { x: 0, y: 0, w: 1, h: 1 }, data: png.split(',')[1], ext: 'png', alt: '手写批注' });
+        }
+      } catch (_) { /* 笔迹栅格化失败不阻塞导出 */ }
+    }
     slides.push({ notes: includeNotes ? (slide.notes || '') : '', background, blocks });
     if (opts.onProgress) opts.onProgress({ done: k + 1, count: pageList.length, page: pageIndex + 1 });
   }
@@ -180,6 +193,7 @@ function markExtras(m = {}, doc = null) {
   if (m.u) x.underline = true;
   if (m.strike) x.strike = true;
   if (m.color) x.color = hexNoHash(resolveTextColor(m.color, doc));
+  if (m.bg) x.highlight = hexNoHash(m.bg);
   if (m.size) x.fontPx = Number(m.size) || 0;
   if (m.font) x.font = String(m.font);
   if (m.sup) x.baseline = '30000';
@@ -203,7 +217,10 @@ function richParagraphs(content, fontPx, base, ctx, align = 'l', transform = nul
       if (part) lines[lines.length - 1].push(...citeRuns(transform ? transform(part) : part, size, merged, ctx.citeIndex));
     });
   }
-  return lines.map((runs) => para(runs.length ? runs : citeRuns('', fontPx, base, ctx.citeIndex), align));
+  const lh = Number(content?.lineHeight);
+  const lhPct = lh > 0 ? Math.round(Math.max(0.8, Math.min(3, lh)) * 100) : 0;
+  return lines.map((runs) => para(runs.length ? runs : citeRuns('', fontPx, base, ctx.citeIndex), align,
+    lhPct ? { lineSpacingPct: lhPct } : {}));
 }
 
 async function pushBlock(out, b, ctx, doc, rasterCache) {
@@ -274,7 +291,10 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
     if (c.italic === true) base.italic = true;
     if (c.underline === true) base.underline = true;
     if (c.strike === true) base.strike = true;
+    if (c.sup === true) base.baseline = '30000';
+    if (c.sub === true) base.baseline = '-25000';
     if (hex) base.color = hex;
+    if (c.bg) base.highlight = hexNoHash(c.bg);
     else if (c.style === 'h1') base.color = CT('primary', C_TEXT);
     else if (c.style === 'note' || c.style === 'quote' || c.style === 'caption') base.color = CT('muted', C_MUTED);
     const paragraphs = richParagraphs(c, fontPx, base, ctx, alignCode);
@@ -311,6 +331,15 @@ async function pushBlock(out, b, ctx, doc, rasterCache) {
       paragraphs: richParagraphs(c, 22, { color: cMuted }, ctx, 'ctr', (t) => compileTemplate(t, ctx)),
     });
     out.push({ kind: 'rect', rect: { x: rect.x, y: rect.y, w: rect.w, h: 0.0035 }, fill: cRule });
+    return;
+  }
+
+  if (b.type === 'pagenum') {
+    const alignCode = c.align === 'center' ? 'c' : c.align === 'left' ? 'l' : 'r';
+    out.push({
+      kind: 'text', rect, anchor: 'ctr',
+      paragraphs: richParagraphs(c, 22, { color: cMuted }, ctx, alignCode, (t) => compileTemplate(t, ctx)),
+    });
     return;
   }
 
@@ -468,6 +497,7 @@ export function buildPrintRoot(doc, dataView, opts = {}) {
     const ctx = { slideId: slide.id, pageIndex, total, slide, doc, citeIndex };
     for (const b of slide.blocks || []) renderBlock(slideEl, b, ctx);
     try { renderAnnotations(slideEl, doc, dataView); } catch (_) { /* 标注失败不阻塞导出 */ }
+    try { renderInkLayer(slideEl, doc, slide); } catch (_) { /* 笔迹失败不阻塞导出 */ }
     stage.appendChild(slideEl);
     page.appendChild(stage);
     root.appendChild(page);

@@ -7,6 +7,7 @@
 
 import { ensureTemplates, BLANK_SCRIPT, uniqueScriptName } from './templates.js';
 import { presetsForBlockType, presetTargetName } from './script-presets.js';
+import { inlineSourcesOf, inlineVarOf, isValidInlineVar } from './content-source.js';
 
 const PY_KW = new Set([
   'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue', 'def', 'del',
@@ -48,10 +49,20 @@ export function highlightPy(code) {
   return out + (src.endsWith('\n') ? ' ' : '');
 }
 
-/** 从 Python Traceback 中定位报错行号（支持 `File "...", line 12` 与 `line 12`） */
+/** 从 Python Traceback 中定位报错行号（支持 `File "...", line 12` 与 `line 12`）
+ *  内嵌表运行经 sidecar 包装器 `_huoban_run.py` 执行时，跳过包装器/第三方库帧，取用户脚本帧 */
 export function parseErrorLine(err) {
   const s = String(err || '');
-  const m = s.match(/File\s+"[^"]+",\s*line\s+(\d+)/i) || s.match(/\bline\s+(\d+)\b/i);
+  const frames = [...s.matchAll(/File\s+"([^"]+)",\s*line\s+(\d+)/gi)];
+  if (frames.length) {
+    const userFrames = frames.filter((m) => {
+      const p = String(m[1] || '').replace(/\\/g, '/');
+      return !/_huoban_run[^/]*\.py$/i.test(p) && !/site-packages|dist-packages/i.test(p);
+    });
+    const pick = (userFrames.length ? userFrames[userFrames.length - 1] : frames[frames.length - 1]);
+    return Number(pick[2]) || 0;
+  }
+  const m = s.match(/\bline\s+(\d+)\b/i);
   return m ? Number(m[1]) : 0;
 }
 
@@ -77,9 +88,7 @@ export function createScriptPanel(hooks = {}) {
   const fileCount = $('sp-file-count');
   const bindHint = $('script-bind-hint');
   const runState = $('sp-run-state');
-  const outputBox = $('sp-output');
   const outputBody = $('sp-output-body');
-  const outputToggle = $('btn-sp-output-toggle');
   const errorLineBtn = $('sp-error-line');
 
   let current = null;       // 当前编辑的脚本路径 scripts/xxx.py
@@ -87,9 +96,7 @@ export function createScriptPanel(hooks = {}) {
   let dirtyEditor = false;
   let templates = null;
   let errorLine = 0;
-  let outputOpen = false;
   let logLines = [];
-  let outputCollapsedByUser = false;
 
   function doc() { return getDoc(); }
   function listScripts() {
@@ -162,7 +169,7 @@ export function createScriptPanel(hooks = {}) {
     let out = '';
     for (let i = 1; i <= n; i++) {
       const mark = i === errorLine ? ' class="err-line"' : '';
-      out += `<span${mark}>${i}</span>${i < n ? '\n' : ''}`;
+      out += `<div class="sd-gutter-line"><span${mark}>${i}</span></div>`;
     }
     gutter.innerHTML = out;
     gutter.scrollTop = ta.scrollTop;
@@ -232,15 +239,6 @@ export function createScriptPanel(hooks = {}) {
     runState.textContent = text;
   }
 
-  function setOutputOpen(open) {
-    outputOpen = !!open;
-    if (outputBox) outputBox.hidden = !outputOpen;
-    if (outputToggle) {
-      outputToggle.textContent = `${outputOpen ? '▾' : '▸'} 运行输出${logLines.length ? ` (${logLines.length})` : ''}`;
-      outputToggle.setAttribute('aria-expanded', String(outputOpen));
-    }
-  }
-
   function appendOutput(line, cls = 'muted') {
     logLines.push(`[${new Date().toLocaleTimeString('zh-CN', { hour12: false })}] ${line}`);
     if (logLines.length > 30) logLines = logLines.slice(-30);
@@ -248,8 +246,6 @@ export function createScriptPanel(hooks = {}) {
       outputBody.textContent = logLines.join('\n');
       outputBody.className = cls;
     }
-    if (!outputCollapsedByUser && cls === 'fail') setOutputOpen(true);
-    else setOutputOpen(outputOpen);
   }
 
   function setErrorLine(n) {
@@ -427,7 +423,7 @@ export function createScriptPanel(hooks = {}) {
     }
   }
 
-  async function insertTemplate() {
+  async   function insertTemplate() {
     const d = doc();
     if (!d) { setStatus('请先新建或打开文档', 'fail'); return; }
     if (!templates) await loadTemplates();
@@ -444,17 +440,88 @@ export function createScriptPanel(hooks = {}) {
     setStatus(`已插入模板「${tpl.name}」→ ${name}（未保存）· 可改写后点「运行」`, 'ok');
   }
 
-  function newBlank() {
+  /** 为「脚本生成 + 使用内置数据表」的块生成注释：列出运行时会自动读入的变量 */
+  function inlineVarComment(d, block) {
+    const src = block?.content?.source;
+    if (!src || src.kind !== 'script' || src.useInline !== true) return '';
+    const list = inlineSourcesOf(d);
+    const lines = ['# 已勾选「使用内置数据表」：运行时自动读入以下变量（pandas.read_csv）'];
+    if (!list.length) {
+      lines.push('# （文档内暂无内嵌表：请在代码栏「管理内置数据表…」新增）');
+    } else {
+      for (const s of list) {
+        const v = inlineVarOf(s, d);
+        lines.push(`#   ${v} = pandas.read_csv(...)  # ${s.name || s.id}`);
+      }
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  function newBlank(opts = {}) {
     const d = doc();
-    if (!d) { setStatus('请先新建或打开文档', 'fail'); return; }
-    const name = uniqueScriptName(d, 'custom');
+    if (!d) { setStatus('请先新建或打开文档', 'fail'); return ''; }
+    const name = uniqueScriptName(d, opts.name || 'custom');
+    const block = getSelectedBlock?.();
+    const comment = inlineVarComment(d, block);
     d.extras = d.extras || {};
-    d.extras[name] = Array.from(new TextEncoder().encode(BLANK_SCRIPT));
+    d.extras[name] = Array.from(new TextEncoder().encode(`${comment}${BLANK_SCRIPT}`));
+    // 当前块来源为脚本生成时，新建空白脚本即绑定到该块
+    if (block && block.content?.source && block.content.source.kind === 'script') {
+      block.content.source.script = name;
+      if (!block.binding || typeof block.binding !== 'object') block.binding = {};
+      block.binding.script = name;
+    }
+    onMutated('script-new');
     refreshScriptSelectors(name);
-    onMutated('script');
     openScript(name, { expand: true });
     if (scriptStatus) { scriptStatus.className = 'ok'; scriptStatus.textContent = `已新建 ${name}`; }
-    setStatus(`已新建空白脚本 ${name}（未保存）· 可在编辑器中改写并运行`, 'ok');
+    setStatus(`已新建空白脚本 ${name}（未保存）· 可改写后点「运行」`, 'ok');
+    return name;
+  }
+
+  /** 规范化脚本名：接受 foo / foo.py / scripts/foo.py → scripts/foo.py；非法返回 error */
+  function normalizeScriptName(input) {
+    let base = String(input ?? '').trim();
+    if (!base) return { ok: false, error: '脚本名不能为空' };
+    base = base.replace(/\\/g, '/');
+    if (base.startsWith('scripts/')) base = base.slice('scripts/'.length);
+    if (base.toLowerCase().endsWith('.py')) base = base.slice(0, -3);
+    if (!base || base.includes('/')) return { ok: false, error: '只能填写脚本名称，不能包含目录' };
+    if (/[<>:"|?*\x00-\x1f]/.test(base)) return { ok: false, error: '脚本名不能包含特殊字符' };
+    const name = `scripts/${base}.py`;
+    return { ok: true, name, base };
+  }
+
+  /** 重命名脚本（文档内重名检查；同步更新引用它的块） */
+  function renameScript(oldName, rawNew) {
+    const d = doc();
+    if (!d || !oldName || d.extras?.[oldName] === undefined) return { ok: false, error: `脚本不存在：${oldName || '(未指定)'}` };
+    const norm = normalizeScriptName(rawNew);
+    if (!norm.ok) return norm;
+    const newName = norm.name;
+    if (newName === oldName) return { ok: true, name: newName, unchanged: true };
+    const lower = newName.toLowerCase();
+    const clash = Object.keys(d.extras || {}).find((k) => k !== oldName && k.toLowerCase() === lower);
+    if (clash !== undefined) return { ok: false, error: `文档内已存在同名脚本：${newName}` };
+    // 若当前正在编辑旧脚本且有未保存改动，一并迁移
+    d.extras = d.extras || {};
+    const bytes = (current === oldName && dirtyEditor)
+      ? Array.from(new TextEncoder().encode(ta.value))
+      : d.extras[oldName];
+    delete d.extras[oldName];
+    d.extras[newName] = bytes;
+    for (const s of d.content?.slides || []) {
+      for (const b of s.blocks || []) {
+        if (b.binding?.script === oldName) b.binding.script = newName;
+        if (b.content?.script === oldName) b.content.script = newName;
+        if (b.content?.source?.script === oldName) b.content.source.script = newName;
+      }
+    }
+    if (current === oldName) { current = newName; dirtyEditor = false; updateTitle(); }
+    onMutated('script-rename');
+    refreshScriptSelectors(dsScript?.value === oldName ? newName : undefined);
+    renderFileList();
+    return { ok: true, name: newName };
   }
 
   function editSelected() {
@@ -510,18 +577,9 @@ export function createScriptPanel(hooks = {}) {
       saveScript();
     });
     $('btn-script-run')?.addEventListener('click', runScript);
-    $('btn-script-run-pane')?.addEventListener('click', async () => {
-      const name = dsScript?.value;
-      if (name && name !== current) openScript(name, { expand: false });
-      await runScript();
-    });
+    // btn-script-new / btn-script-run-pane 由 app.js 代码栏统一绑定（需读取当前块的内置数据表勾选）
     $('btn-tpl-insert')?.addEventListener('click', insertTemplate);
-    $('btn-script-new')?.addEventListener('click', newBlank);
     $('btn-script-edit')?.addEventListener('click', editSelected);
-    outputToggle?.addEventListener('click', () => {
-      outputCollapsedByUser = outputOpen;
-      setOutputOpen(!outputOpen);
-    });
     errorLineBtn?.addEventListener('click', () => jumpToLine(errorLine));
     fileList?.addEventListener('click', (e) => {
       const del = e.target.closest('[data-del-script]');
@@ -559,7 +617,13 @@ export function createScriptPanel(hooks = {}) {
       if (gutter) gutter.scrollTop = ta.scrollTop;
       if (hl) { hl.scrollTop = ta.scrollTop; hl.scrollLeft = ta.scrollLeft; }
     });
+    ta?.addEventListener('compositionend', () => {
+      syncGutter();
+      syncHighlight();
+    });
     ta?.addEventListener('keydown', (e) => {
+      // 中文输入法组合期不拦截 Enter/Esc/Tab，避免吞掉上屏与换行
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.preventDefault(); setCollapsed(true); return; }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
@@ -576,6 +640,8 @@ export function createScriptPanel(hooks = {}) {
       if (e.key === 'Tab') {
         e.preventDefault();
         insertText('    ');
+        syncGutter();
+        syncHighlight();
         return;
       }
       if (e.key === 'Enter') {
@@ -586,6 +652,8 @@ export function createScriptPanel(hooks = {}) {
         let indent = (line.match(/^[ \t]*/) || [''])[0];
         if (/:\s*$/.test(line)) indent += '    ';
         insertText(`\n${indent}`);
+        syncGutter();
+        syncHighlight();
       }
     });
 
@@ -602,6 +670,8 @@ export function createScriptPanel(hooks = {}) {
     closeScript,
     saveScript,
     deleteScript,
+    renameScript,
+    normalizeScriptName,
     runScript,
     insertTemplate,
     newBlank,

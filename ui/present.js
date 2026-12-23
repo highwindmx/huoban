@@ -5,6 +5,7 @@
 
 import { renderBlock as defaultRenderBlock } from './render/blocks/index.js';
 import { renderAnnotations as defaultRenderAnnotations } from './render/annotation.js';
+import { renderInkLayer } from './ink.js';
 import { buildCitationIndex } from './references.js';
 import { pageSizeOf, visibleIndexes, nextVisible, resolveLink, animationPlan } from './deck.js';
 
@@ -27,10 +28,13 @@ export function createPresenter(opts = {}) {
   const onNotice = opts.onNotice || (() => {});
   const getNotesSize = opts.getNotesSize || (() => 17);
   const setNotesSize = opts.setNotesSize || (() => {});
+  const setFullscreen = opts.setFullscreen || null;
 
   const root = document.getElementById('present-root');
   let open = false;
   let closing = false;
+  let usedNativeFullscreen = false;
+  let sessionSeq = 0;
   let index = 0;
   let notesVisible = false;
   let notesSize = Number(getNotesSize()) || 17;
@@ -42,6 +46,7 @@ export function createPresenter(opts = {}) {
   let ticker = null;
   let speakerActive = false;
   let unlistenCommands = null;
+  let unlistenClosed = null;
   // V5 W6/W7：动画步骤、自动换片、排练计时、访问历史
   let animCtx = null;
   let animAutoTimer = null;
@@ -97,6 +102,7 @@ export function createPresenter(opts = {}) {
       renderBlock(el, b, ctx);
     }
     try { renderAnnotations(el, doc, getDataView()); } catch (_) { /* 标注异常不影响演示 */ }
+    try { renderInkLayer(el, doc, slide); } catch (_) { /* 笔迹异常不影响演示 */ }
     return el.innerHTML;
   }
 
@@ -380,6 +386,7 @@ export function createPresenter(opts = {}) {
       paused,
       blank,
       notesSize,
+      session: sessionSeq,
       clock: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
       currentHtml: slides[index] ? slideMarkup(slides[index], index, slides.length, doc) : '',
       nextHtml: slides[index + 1] ? slideMarkup(slides[index + 1], index + 1, slides.length, doc) : '',
@@ -433,7 +440,7 @@ export function createPresenter(opts = {}) {
   }
 
   function onFullscreenChange() {
-    if (closing) return;
+    if (closing || usedNativeFullscreen) return;
     if (open && !document.fullscreenElement) close();
   }
   function onResize() { if (open) fit(); }
@@ -466,6 +473,7 @@ export function createPresenter(opts = {}) {
     const doc = getDoc();
     if (!doc || !(doc.content?.slides || []).length) return;
     open = true;
+    sessionSeq += 1;
     navHistory.length = 0;
     index = Math.max(0, Number(getStartIndex()) || 0);
     if (request.fromStart) index = 0;
@@ -502,12 +510,22 @@ export function createPresenter(opts = {}) {
       if (speakerActive) syncSpeaker();
     }, 1000);
 
-    try {
-      if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
-        const p = document.documentElement.requestFullscreen();
-        if (p && p.catch) p.catch(() => {});
-      }
-    } catch (_) { /* 全屏不可用就窗口内覆盖演示 */ }
+    // 桌面端走 Tauri 原生全屏；HTML Fullscreen 在 WebView2 下按 Esc 退出会吞掉系统标题栏按钮
+    usedNativeFullscreen = false;
+    if (setFullscreen) {
+      try {
+        const r = await setFullscreen(true);
+        usedNativeFullscreen = !!(r && r.ok);
+      } catch (_) { /* 回退 HTML Fullscreen */ }
+    }
+    if (!usedNativeFullscreen) {
+      try {
+        if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
+          const p = document.documentElement.requestFullscreen();
+          if (p && p.catch) p.catch(() => {});
+        }
+      } catch (_) { /* 全屏不可用就窗口内覆盖演示 */ }
+    }
 
     // 双屏演讲者视图：仅副屏可用时启用；失败回退单屏 HUD
     speakerActive = false;
@@ -518,6 +536,14 @@ export function createPresenter(opts = {}) {
           speakerActive = true;
           if (speakerHooks.listenCommands) {
             unlistenCommands = await speakerHooks.listenCommands(onCommand);
+          }
+          if (speakerHooks.listenClosed) {
+            try {
+              unlistenClosed = await speakerHooks.listenClosed(() => {
+                // 副窗已被用户或系统关闭：主窗静默降级为单屏 HUD 演示，不再推送更新
+                speakerActive = false;
+              });
+            } catch (_) { unlistenClosed = null; }
           }
           await syncSpeaker();
         } else if (request.speaker) {
@@ -545,8 +571,14 @@ export function createPresenter(opts = {}) {
     cancelJump();
     if (typeof unlistenCommands === 'function') { try { unlistenCommands(); } catch (_) {} }
     unlistenCommands = null;
+    if (typeof unlistenClosed === 'function') { try { unlistenClosed(); } catch (_) {} }
+    unlistenClosed = null;
     root.classList.remove('open', 'show-notes', 'blank-black', 'blank-white', 'hud-hidden');
     document.body.classList.remove('presenting');
+    if (usedNativeFullscreen && setFullscreen) {
+      usedNativeFullscreen = false;
+      try { await setFullscreen(false); } catch (_) { /* ignore */ }
+    }
     window.removeEventListener('keydown', onKey, true);
     window.removeEventListener('resize', onResize);
     window.removeEventListener('pointermove', onPointer);

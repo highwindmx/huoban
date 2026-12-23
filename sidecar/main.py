@@ -739,8 +739,174 @@ def _validate_table_json(text: str) -> dict:
     }
 
 
+_INLINE_RUNNER_SRC = r'''# -*- coding: utf-8 -*-
+# 活板自动生成：内嵌表变量预加载包装器（不改变用户脚本行号：exec(compile(src, 原始脚本路径))）
+import sys as _hb_sys
+
+_TABLES = __HB_TABLES__
+_SCRIPT = __HB_SCRIPT__
+
+
+def _hb_mini_pandas():
+    import csv as _csv
+
+    class Series(list):
+        def tolist(self):
+            return list(self)
+
+        @property
+        def values(self):
+            return list(self)
+
+    class DataFrame:
+        def __init__(self, columns, rows):
+            self.columns = list(columns)
+            self._rows = [list(r) for r in rows]
+
+        @property
+        def shape(self):
+            return (len(self._rows), len(self.columns))
+
+        @property
+        def empty(self):
+            return not self._rows
+
+        @property
+        def values(self):
+            return [list(r) for r in self._rows]
+
+        def __len__(self):
+            return len(self._rows)
+
+        def __iter__(self):
+            return iter(self.columns)
+
+        def __getitem__(self, key):
+            if isinstance(key, str):
+                if key not in self.columns:
+                    raise KeyError(key)
+                i = self.columns.index(key)
+                return Series(r[i] for r in self._rows)
+            if isinstance(key, (list, tuple)):
+                idx = [self.columns.index(k) for k in key]
+                return DataFrame(key, [[r[i] for i in idx] for r in self._rows])
+            return Series(r[key] for r in self._rows)
+
+        def get(self, key, default=None):
+            return self[key] if key in self.columns else default
+
+        def head(self, n=5):
+            return DataFrame(self.columns, self._rows[:n])
+
+        def to_dict(self, orient="dict"):
+            if orient == "records":
+                return [{c: r[i] for i, c in enumerate(self.columns)} for r in self._rows]
+            if orient == "list":
+                return {c: [r[i] for r in self._rows] for i, c in enumerate(self.columns)}
+            return {c: {i: r[ci] for i, r in enumerate(self._rows)} for ci, c in enumerate(self.columns)}
+
+        def iterrows(self):
+            for i, r in enumerate(self._rows):
+                yield i, Series(r)
+
+        def itertuples(self, index=False, name="Pandas"):
+            from collections import namedtuple
+            NT = namedtuple(name, ["Index"] + self.columns) if index else namedtuple(name, self.columns)
+            for i, r in enumerate(self._rows):
+                yield NT(i, *r) if index else NT(*r)
+
+        def __repr__(self):
+            return "DataFrame(shape=%r, columns=%r)" % (self.shape, self.columns)
+
+    def read_csv(path, **kwargs):
+        delim = kwargs.get("sep") or kwargs.get("delimiter") or ","
+        with open(path, "r", encoding=kwargs.get("encoding") or "utf-8-sig", newline="") as f:
+            rd = list(_csv.reader(f, delimiter=delim))
+        if not rd:
+            return DataFrame([], [])
+        cols = rd[0]
+        rows = []
+        for raw in rd[1:]:
+            row = []
+            for v in raw:
+                s = v.strip()
+                if s == "":
+                    row.append("")
+                else:
+                    try:
+                        row.append(int(s))
+                    except ValueError:
+                        try:
+                            row.append(float(s))
+                        except ValueError:
+                            row.append(v)
+            row += [""] * (len(cols) - len(row))
+            rows.append(row[:len(cols)])
+        return DataFrame(cols, rows)
+
+    _DF = DataFrame
+    _Series = Series
+    _read_csv = read_csv
+
+    class _Module:
+        DataFrame = _DF
+        Series = _Series
+        read_csv = staticmethod(_read_csv)
+
+        def __repr__(self):
+            return "<pandas fallback (huoban inline)>"
+
+    mod = _Module()
+    _hb_sys.modules.setdefault("pandas", mod)
+    return mod
+
+
+try:
+    import pandas as _hb_pd
+except Exception:
+    _hb_pd = _hb_mini_pandas()
+
+_hb_globals = {
+    "__name__": "__main__",
+    "__file__": _SCRIPT,
+    "__package__": None,
+    "__cached__": None,
+    "__builtins__": __builtins__,
+}
+_hb_sys.argv = [_SCRIPT]
+for _var, _csv_path in _TABLES:
+    _hb_globals[_var] = _hb_pd.read_csv(_csv_path)
+with open(_SCRIPT, "r", encoding="utf-8") as _f:
+    _src = _f.read()
+exec(compile(_src, _SCRIPT, "exec"), _hb_globals)
+'''
+
+
+def _write_inline_csv(json_path: str) -> str:
+    """把内嵌表缓存 JSON（columns + rows）写成临时 CSV，供 pandas.read_csv 读取。"""
+    import csv
+    with open(json_path, "r", encoding="utf-8") as f:
+        obj = json.load(f)
+    columns = [str(c) for c in (obj.get("columns") or [])]
+    rows = obj.get("rows") or []
+    csv_path = str(Path(json_path).with_suffix(".csv"))
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(columns)
+        for r in rows:
+            if isinstance(r, dict):
+                vals = [r.get(c, "") for c in columns]
+            elif isinstance(r, (list, tuple)):
+                vals = list(r[:len(columns)]) + [""] * max(0, len(columns) - len(r))
+            else:
+                vals = [r]
+            w.writerow(["" if v is None else v for v in vals])
+    return csv_path
+
+
 def _run_script(script_rel: str, cache_path: str, out_path: str, params: dict, block_type: str = "chart") -> None:
-    """执行包内脚本：通过环境变量传 IO 路径，30s 超时，非零退出即失败。"""
+    """执行包内脚本：通过环境变量传 IO 路径，30s 超时，非零退出即失败。
+    inline_tables（[{var, json_path}]）非空时写临时包装器预加载变量（pandas.read_csv）后执行用户脚本。"""
     if not script_rel or not Path(script_rel).exists():
         raise SidecarError("ENOENT_SOURCE", f"脚本不存在: {script_rel}")
     out_p = Path(out_path)
@@ -755,6 +921,32 @@ def _run_script(script_rel: str, cache_path: str, out_path: str, params: dict, b
             f.write('{"columns": [], "rows": [], "schema": []}')
         tmp_input = tmp_name
         input_path = Path(tmp_name)
+    # 内嵌表变量预加载（勾选「使用内置数据表」时由 Rust 传入）
+    tmp_runner = None
+    cmd = [sys.executable, str(script_rel)]
+    inline_tables = params.get("inline_tables") or []
+    if inline_tables:
+        try:
+            pairs = []
+            for item in inline_tables:
+                var = str((item or {}).get("var") or "")
+                jp = str((item or {}).get("json_path") or "")
+                if not var or not jp or not Path(jp).exists():
+                    continue
+                pairs.append((var, _write_inline_csv(jp)))
+            if pairs:
+                import tempfile
+                fd, runner_name = tempfile.mkstemp(prefix="_huoban_run_", suffix=".py")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(_INLINE_RUNNER_SRC
+                            .replace("__HB_TABLES__", repr(pairs))
+                            .replace("__HB_SCRIPT__", repr(str(script_rel))))
+                tmp_runner = runner_name
+                cmd = [sys.executable, runner_name]
+        except SidecarError:
+            raise
+        except Exception as e:
+            raise SidecarError("INLINE_TABLE_ERROR", f"准备内嵌数据表失败：{e}")
     env = os.environ.copy()
     env.update({
         "HUOBAN_INPUT": str(input_path),
@@ -771,7 +963,7 @@ def _run_script(script_rel: str, cache_path: str, out_path: str, params: dict, b
     try:
         kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
         proc = subprocess.run(
-            [sys.executable, str(script_rel)],
+            cmd,
             env=env, capture_output=True, text=True, timeout=RENDER_TIMEOUT, **kw,
         )
     except subprocess.TimeoutExpired:
@@ -780,6 +972,11 @@ def _run_script(script_rel: str, cache_path: str, out_path: str, params: dict, b
         if tmp_input:
             try:
                 os.unlink(tmp_input)
+            except OSError:
+                pass
+        if tmp_runner:
+            try:
+                os.unlink(tmp_runner)
             except OSError:
                 pass
     if proc.returncode != 0:

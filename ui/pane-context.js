@@ -1,5 +1,5 @@
-// #10：右侧任务窗格的规范化右键菜单（替代 WebView2 默认菜单）。
-// 只接管 .pane-body 区域；画布/文献窗格仍用各自已有的菜单。
+// #10：右侧任务窗格与外壳（顶部标签页 / 功能区 / 底部信息栏）的规范化右键菜单，替代 WebView2 默认菜单。
+// 接管 .pane-body 与 .tab-row / .ribbon / .ribbon-edit-bar / .statusbar；画布/文献窗格仍用各自已有的菜单。
 // 菜单项按右键目标智能出现：输入框→剪切/复制/粘贴/全选；文本→复制；颜色框→复制颜色值。
 
 let menu = null;
@@ -33,11 +33,11 @@ function hide() {
 
 let lastTarget = null;
 function itemsFor(target) {
-  const isField = target && (target.matches?.('input, textarea') || target.isContentEditable);
+  const field = isField(target);
   const isColor = target && target.id && /fill|stroke|-color|color-/.test(target.id);
   const hasText = !!(target && (target.value || target.textContent || '').trim());
   const items = [];
-  if (isField) {
+  if (field) {
     items.push({ action: 'cut', label: '剪切', kbd: 'Ctrl+X' });
     items.push({ action: 'copy', label: '复制', kbd: 'Ctrl+C' });
     items.push({ action: 'paste', label: '粘贴', kbd: 'Ctrl+V' });
@@ -50,6 +50,51 @@ function itemsFor(target) {
 }
 
 function isHex(v) { return /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(String(v || '').trim()); }
+
+function isField(target) {
+  return !!(target && (target.matches?.('input, textarea, select') || target.isContentEditable));
+}
+
+/** 外壳区域：顶部标签页 / 功能区 / 底部信息栏，全部使用自绘菜单 */
+function chromeZone(target) {
+  if (target?.closest?.('.tab-row, .ribbon, .ribbon-edit-bar')) return 'ribbon';
+  if (target?.closest?.('.statusbar')) return 'status';
+  return null;
+}
+
+function chromeItemsFor(target, zone) {
+  const items = [];
+  if (isField(target)) {
+    items.push({ action: 'cut', label: '剪切', kbd: 'Ctrl+X' });
+    items.push({ action: 'copy', label: '复制', kbd: 'Ctrl+C' });
+    items.push({ action: 'paste', label: '粘贴', kbd: 'Ctrl+V' });
+    items.push({ action: 'selectAll', label: '全选', kbd: 'Ctrl+A' });
+  }
+  if (zone === 'ribbon') {
+    const editing = !!window.__ribbonCustom?.isEditing?.();
+    items.push({ sep: true });
+    items.push({ action: 'ribbonEditToggle', label: editing ? '退出编辑模式' : '编辑功能区（拖放）' });
+    items.push({ action: 'ribbonCustom', label: '自定义功能区…' });
+    items.push({ action: 'ribbonReset', label: '恢复默认布局' });
+  } else {
+    items.push({ action: 'copyStatus', label: '复制状态信息' });
+  }
+  return items;
+}
+
+function renderItems(items) {
+  return items.map((it) => {
+    if (it.sep) return '<div class="pane-ctx-sep" role="separator"></div>';
+    return `<button class="pane-ctx-item${it.disabled ? ' disabled' : ''}" data-action="${it.action}" role="menuitem"><span>${it.label}</span>${it.kbd ? `<kbd>${it.kbd}</kbd>` : ''}</button>`;
+  }).join('');
+}
+
+function showMenu(m, e) {
+  m.hidden = false;
+  const w = m.offsetWidth || 160, h = m.offsetHeight || 100;
+  m.style.left = `${Math.max(4, Math.min((window.innerWidth || 1280) - w - 4, e.clientX))}px`;
+  m.style.top = `${Math.max(4, Math.min((window.innerHeight || 800) - h - 4, e.clientY))}px`;
+}
 
 function runAction(action) {
   const t = lastTarget;
@@ -72,24 +117,30 @@ function runAction(action) {
       navigator.clipboard?.writeText((t?.textContent || '').trim());
     } else if (action === 'copyColor') {
       navigator.clipboard?.writeText(t.value.trim());
+    } else if (action === 'ribbonEditToggle') {
+      window.__ribbonCustom?.setEditMode?.(!window.__ribbonCustom.isEditing());
+    } else if (action === 'ribbonCustom') {
+      window.__ribbonCustom?.open?.();
+    } else if (action === 'ribbonReset') {
+      window.__ribbonCustom?.reset?.();
+    } else if (action === 'copyStatus') {
+      const ids = ['status-data', 'doc-status', 'page-info'];
+      const text = ids.map((id) => document.getElementById(id)?.textContent?.trim()).filter(Boolean).join(' · ');
+      navigator.clipboard?.writeText(text);
     }
   } catch (_) { /* 剪贴板不可用时静默 */ }
 }
 
 export function initPaneContext() {
   document.addEventListener('contextmenu', (e) => {
+    const zone = chromeZone(e.target);
     const pane = e.target.closest?.('.pane-body');
-    if (!pane) return; // 画布/文献等有自己的菜单
+    if (!zone && !pane) return; // 画布/文献等有自己的菜单
     e.preventDefault();
     e.stopPropagation();
     lastTarget = e.target;
     const m = ensureMenu();
-    m.innerHTML = itemsFor(e.target).map((it) =>
-      `<button class="pane-ctx-item${it.disabled ? ' disabled' : ''}" data-action="${it.action}" role="menuitem"><span>${it.label}</span>${it.kbd ? `<kbd>${it.kbd}</kbd>` : ''}</button>`
-    ).join('');
-    m.hidden = false;
-    const w = m.offsetWidth || 160, h = m.offsetHeight || 100;
-    m.style.left = `${Math.max(4, Math.min((window.innerWidth || 1280) - w - 4, e.clientX))}px`;
-    m.style.top = `${Math.max(4, Math.min((window.innerHeight || 800) - h - 4, e.clientY))}px`;
+    m.innerHTML = renderItems(zone ? chromeItemsFor(e.target, zone) : itemsFor(e.target));
+    showMenu(m, e);
   });
 }

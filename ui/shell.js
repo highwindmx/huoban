@@ -36,7 +36,6 @@ const CMD_TARGET = {
   'add-refs': 'btn-add-refs',
   'apply-chrome': 'btn-apply-chrome',
   'refresh-data': 'btn-refresh-data',
-  'refresh-side': 'btn-refresh-data-side',
   delete: 'btn-delete',
   'zoom-in': 'btn-zoom-in',
   'zoom-out': 'btn-zoom-out',
@@ -60,7 +59,12 @@ function runCommand(cmd, sourceEl) {
   if (cmd === 'pane-props') { setPane('props'); return; }
   if (cmd === 'pane-data') { setPane('code'); return; }
   if (cmd === 'pane-annot') { setPane('annot'); return; }
-  if (cmd === 'pane-annot-rule') { setPane('annot-rule'); return; }
+  if (cmd === 'pane-annot-rule') {
+    // v0.0.4：原「标注规则」窗格并入「标注」窗格；该入口打开标注并切到「本页」规则范围
+    setPane('annot');
+    window.dispatchEvent(new CustomEvent('hb:annot-filter', { detail: { filter: 'page' } }));
+    return;
+  }
   if (cmd === 'pane-script') {
     // V5.1 §4.2：脚本命令打开可拖动脚本浮窗，并定位到代码栏
     setPane('code');
@@ -187,8 +191,9 @@ let activePane = 'props';
 function setPane(name) {
   // V5.1 R31/R32：历史与审阅已迁到左栏，旧调用自动转左栏标签
   if (name === 'history' || name === 'review') { showLeft(name); return; }
-  // V5.1 R31：旧 pane id 兼容（data / script → code）
+  // V5.1 R31：旧 pane id 兼容（data / script → code；annot-rule → annot）
   if (name === 'data' || name === 'script') name = 'code';
+  if (name === 'annot-rule') name = 'annot';
   activePane = name;
   if (paneWrap) paneWrap.classList.remove('collapsed');
   railBtns.forEach((b) => {
@@ -507,8 +512,13 @@ function bindU6Shell() {
     }
     if (e.altKey && !ctrl && !e.shiftKey && ['1', '2', '3', '4', '5'].includes(e.key)) {
       e.preventDefault(); e.stopPropagation();
-      // V5.1 §4.1：Alt+1 属性 / Alt+2 代码 / Alt+3 标注 / Alt+4 标注规则 / Alt+5 文献
-      const paneMap = { 1: 'props', 2: 'code', 3: 'annot', 4: 'annot-rule', 5: 'refs' };
+      // V5.1 §4.1：Alt+1 属性 / Alt+2 代码 / Alt+3 标注 / Alt+4 标注（本页规则）/ Alt+5 文献
+      if (e.key === '4') {
+        setPane('annot');
+        window.dispatchEvent(new CustomEvent('hb:annot-filter', { detail: { filter: 'page' } }));
+        return;
+      }
+      const paneMap = { 1: 'props', 2: 'code', 3: 'annot', 5: 'refs' };
       if (paneMap[e.key]) setPane(paneMap[e.key]);
       return;
     }
@@ -558,6 +568,7 @@ async function initShell() {
   let savedPane = typeof st.pane === 'string' ? st.pane : 'props';
   if (savedPane === 'structure') savedPane = '';
   if (savedPane === 'data' || savedPane === 'script') savedPane = 'code';
+  if (savedPane === 'annot-rule') savedPane = 'annot';
   if (savedPane === 'history' || savedPane === 'review') { showLeft(savedPane); savedPane = 'props'; }
   if (savedPane !== 'props') {
     if (savedPane === '') collapsePane(); else setPane(savedPane);

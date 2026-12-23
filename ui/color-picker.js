@@ -1,4 +1,4 @@
-// R8：可复用颜色选择组件（预设 + 最近使用 + 原生取色 + HEX 输入 + 透明度 + 清除）。
+// R8：可复用颜色选择组件（自动 + 主题颜色 + 标准色 + 最近使用 + 更多颜色 + 取色器 + HEX 输入 + 透明度）。
 // 两种用法：
 //   · initColorPickers(ids)：给文本型颜色输入框（如 #opt-shape-fill）挂触发色块与面板，
 //     不改原 input 的 id/value/input/change 语义。
@@ -20,6 +20,38 @@ const NAME_HEX = {
   primary: '#B4372A', info: '#2F5DA8', success: '#1E7B4D', warning: '#B7791F',
   danger: '#CF222E', purple: '#6B4C9A', gray: '#57606A',
 };
+
+// 主题色：Office 风格 10 列 × 6 档（第 1 行基准色，之后浅色 80/60/40% 与深色 25/50%）
+const THEME_COLUMNS = ['白', '黑', '灰', '深蓝灰', '蓝', '橙', '银灰', '金', '浅蓝', '绿'];
+const THEME_ROWS = [
+  ['#FFFFFF', '#000000', '#E7E6E6', '#44546A', '#4472C4', '#ED7D31', '#A5A5A5', '#FFC000', '#5B9BD5', '#70AD47'],
+  ['#F2F2F2', '#808080', '#D0CECE', '#D6DCE5', '#DAE3F3', '#FBE5D6', '#EDEDED', '#FFF2CC', '#DEEBF7', '#E2F0D9'],
+  ['#D9D9D9', '#595959', '#AFABAB', '#ADB9CA', '#B4C7E7', '#F8CBAD', '#DBDBDB', '#FFE699', '#BDD7EE', '#C5E0B4'],
+  ['#BFBFBF', '#404040', '#767171', '#8497B0', '#8FAADC', '#F4B183', '#C9C9C9', '#FFD966', '#9DC3E6', '#A9D18E'],
+  ['#A6A6A6', '#262626', '#3B3838', '#333F50', '#2F5597', '#C55A11', '#7C7C7C', '#BF9000', '#2E75B6', '#548235'],
+  ['#808080', '#0D0D0D', '#181717', '#222A35', '#203864', '#843C0B', '#535353', '#806000', '#1F4E79', '#385724'],
+];
+const THEME_SHADE_NAMES = ['', '浅色80%', '浅色60%', '浅色40%', '深色25%', '深色50%'];
+// 按列展开：每列一种标准色，自上而下 6 档（与色板 grid-auto-flow: column 对应）
+const THEME_SWATCHES = [];
+for (let col = 0; col < THEME_COLUMNS.length; col++) {
+  for (let row = 0; row < THEME_ROWS.length; row++) {
+    const base = THEME_COLUMNS[col];
+    const shade = THEME_SHADE_NAMES[row];
+    THEME_SWATCHES.push({
+      name: shade ? `${base} ${shade}` : base,
+      hex: THEME_ROWS[row][col],
+    });
+  }
+}
+// 标准色 10 色（Office 常用顺序）
+const STANDARD_COLORS = [
+  ['深红', '#C00000'], ['红', '#FF0000'], ['橙', '#FFC000'], ['黄', '#FFFF00'], ['浅绿', '#92D050'],
+  ['绿', '#00B050'], ['浅蓝', '#00B0F0'], ['蓝', '#0070C0'], ['深蓝', '#002060'], ['紫', '#7030A0'],
+];
+
+const ALL_SWATCHES = [...PRESETS.map(([name, hex]) => ({ name, hex })),
+  ...THEME_SWATCHES, ...STANDARD_COLORS.map(([name, hex]) => ({ name, hex }))];
 
 const MAX_RECENT_COLORS = 8;
 
@@ -109,14 +141,34 @@ export function createColorPicker(o = {}) {
 
   const pop = document.createElement('div');
   pop.className = 'cp-pop';
+  if (o.wide) pop.classList.add('cp-pop-wide');
   pop.hidden = true;
   pop.setAttribute('role', 'dialog');
   pop.setAttribute('aria-label', '颜色选择');
 
-  // 1) 预设
+  // 1) 自动 / 清除（文字色＝自动，底色＝无底色）
+  const autoRow = document.createElement('div');
+  autoRow.className = 'cp-auto-row';
+  const autoChip = document.createElement('button');
+  autoChip.type = 'button';
+  autoChip.className = 'cp-auto-chip';
+  autoChip.dataset.empty = '1';
+  autoChip.title = clearLabel;
+  autoChip.setAttribute('aria-label', clearLabel);
+  const autoText = document.createElement('span');
+  autoText.className = 'cp-auto-text';
+  autoText.textContent = clearLabel;
+  autoRow.appendChild(autoChip);
+  autoRow.appendChild(autoText);
+  if (allowClear) pop.appendChild(autoRow);
+
+  // 2) 主题颜色：顶部浅色条 + 10 列 × 6 档明暗
+  const themeHead = document.createElement('div');
+  themeHead.className = 'cp-sec-title';
+  themeHead.textContent = '主题颜色';
   const grid = document.createElement('div');
   grid.className = 'cp-grid';
-  PRESETS.forEach(([name, hex]) => {
+  THEME_SWATCHES.forEach(({ name, hex }) => {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'cp-chip';
@@ -126,9 +178,10 @@ export function createColorPicker(o = {}) {
     b.style.background = hex;
     grid.appendChild(b);
   });
+  pop.appendChild(themeHead);
   pop.appendChild(grid);
 
-  // 2) 最近使用
+  // 3) 最近使用
   const recentHead = document.createElement('div');
   recentHead.className = 'cp-sec-title';
   recentHead.textContent = '最近使用';
@@ -144,10 +197,35 @@ export function createColorPicker(o = {}) {
   pop.appendChild(recentHead);
   pop.appendChild(recentBox);
 
-  // 3) 自定义：原生取色 + HEX 输入 + 透明度
+  // 4) 标准色
+  const stdHead = document.createElement('div');
+  stdHead.className = 'cp-sec-title';
+  stdHead.textContent = '标准色';
+  const stdRow = document.createElement('div');
+  stdRow.className = 'cp-standard';
+  STANDARD_COLORS.forEach(([name, hex]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'cp-chip cp-chip-std';
+    b.dataset.hex = hex;
+    b.title = `${name} ${hex}`;
+    b.setAttribute('aria-label', name);
+    b.style.background = hex;
+    stdRow.appendChild(b);
+  });
+  pop.appendChild(stdHead);
+  pop.appendChild(stdRow);
+
+  // 5) 其他颜色 / 自定义 HEX / 透明度 / 取色器
+  const moreBtn = document.createElement('button');
+  moreBtn.type = 'button';
+  moreBtn.className = 'cp-more';
+  moreBtn.innerHTML = '<span class="cp-more-ico">🎨</span>其他颜色(M)…';
+  pop.appendChild(moreBtn);
+
   const sec = document.createElement('div');
   sec.className = 'cp-sec-title';
-  sec.textContent = '自定义';
+  sec.textContent = '自定义（HEX）';
   pop.appendChild(sec);
 
   const custom = document.createElement('div');
@@ -186,12 +264,11 @@ export function createColorPicker(o = {}) {
     pop.appendChild(alphaRow);
   }
 
-  const clear = document.createElement('button');
-  clear.type = 'button';
-  clear.className = 'cp-clear';
-  clear.textContent = clearLabel;
-  clear.title = clearLabel;
-  pop.appendChild(clear);
+  const pickerBtn = document.createElement('button');
+  pickerBtn.type = 'button';
+  pickerBtn.className = 'cp-eyedropper';
+  pickerBtn.innerHTML = '<span class="cp-more-ico">💧</span>取色器(E)';
+  pop.appendChild(pickerBtn);
 
   const hexErr = document.createElement('div');
   hexErr.className = 'cp-hex-err';
@@ -216,8 +293,9 @@ export function createColorPicker(o = {}) {
       alphaInput.value = String(current ? a.alpha : 1);
       alphaLabel.textContent = `${Math.round(Number(alphaInput.value) * 100)}%`;
     }
-    grid.querySelectorAll('.cp-chip').forEach((c) => c.classList.toggle('active', (normHex(current) || '') === normHex(c.dataset.hex)));
-    recentBox.querySelectorAll('.cp-chip').forEach((c) => c.classList.toggle('active', (normHex(current) || '') === normHex(c.dataset.hex)));
+    const curHex = normHex(current) || '';
+    pop.querySelectorAll('.cp-chip').forEach((c) => c.classList.toggle('active', curHex === normHex(c.dataset.hex)));
+    autoChip.classList.toggle('active', !curHex);
   }
   function emit(hex, commitNow) {
     current = hex;
@@ -229,9 +307,20 @@ export function createColorPicker(o = {}) {
     }
   }
 
-  grid.addEventListener('click', (e) => {
+  function onChipClick(e) {
     const chip = e.target.closest('.cp-chip');
     if (chip) emit(withAlpha(chip.dataset.hex, currentAlpha()), true);
+  }
+  grid.addEventListener('click', onChipClick);
+  stdRow.addEventListener('click', onChipClick);
+  autoChip.addEventListener('click', () => emit('', true));
+  moreBtn.addEventListener('click', () => { try { native.click(); } catch (_) { /* 无原生取色器时忽略 */ } });
+  pickerBtn.addEventListener('click', async () => {
+    try {
+      if (typeof window.EyeDropper !== 'function') { native.click(); return; }
+      const res = await new window.EyeDropper().open();
+      emit(withAlpha(res.sRGBHex, currentAlpha()), true);
+    } catch (_) { /* 用户取消或环境不支持：保持原值 */ }
   });
   native.addEventListener('input', () => {
     lastBase = native.value.toUpperCase();
@@ -251,10 +340,6 @@ export function createColorPicker(o = {}) {
     alphaLabel.textContent = `${Math.round(Number(alphaInput.value) * 100)}%`;
     if (lastBase) emit(withAlpha(lastBase, currentAlpha()), true);
   });
-  clear.addEventListener('click', () => {
-    hexErr.hidden = true;
-    emit('', true);
-  });
 
   const api = {
     el: pop,
@@ -270,7 +355,7 @@ export function createColorPicker(o = {}) {
       if (anchor && anchor.getBoundingClientRect) {
         const r = anchor.getBoundingClientRect();
         pop.style.position = 'fixed';
-        pop.style.left = `${Math.max(6, Math.min((window.innerWidth || 1280) - 252, r.left))}px`;
+        pop.style.left = `${Math.max(6, Math.min((window.innerWidth || 1280) - (pop.offsetWidth || 320) - 6, r.left))}px`;
         pop.style.top = `${r.bottom + 4}px`;
       }
     },
@@ -316,7 +401,18 @@ export function attachColorSelect(sel, opts = {}) {
   trigger.className = 'cp-trigger';
   trigger.title = opts.title || sel.title || '选择颜色';
   trigger.setAttribute('aria-label', trigger.title);
-  trigger.innerHTML = '<span class="cp-trigger-swatch"></span><span class="cp-trigger-label"></span>';
+  const variant = opts.variant || '';
+  if (variant) {
+    trigger.dataset.variant = variant;
+    trigger.classList.add('cp-trigger-glyphbtn');
+    if (variant === 'bg') {
+      trigger.innerHTML = '<span class="cp-trigger-glyph" aria-hidden="true"><svg viewBox="0 0 16 14" width="14" height="12"><path d="M10.6 1.4l4 4-7.2 7.2-4.7.7.7-4.7 7.2-7.2z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M2.2 13h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span><span class="cp-trigger-bar"></span><span class="cp-trigger-caret" aria-hidden="true">▾</span>';
+    } else {
+      trigger.innerHTML = '<span class="cp-trigger-glyph cp-trigger-a" aria-hidden="true">A</span><span class="cp-trigger-bar"></span><span class="cp-trigger-caret" aria-hidden="true">▾</span>';
+    }
+  } else {
+    trigger.innerHTML = '<span class="cp-trigger-swatch"></span><span class="cp-trigger-label"></span>';
+  }
   sel.parentNode.insertBefore(trigger, sel.nextSibling);
   sel.classList.add('cp-select-hidden');
   sel.setAttribute('tabindex', '-1');
@@ -333,22 +429,30 @@ export function attachColorSelect(sel, opts = {}) {
     const hex = resolvedHex(v);
     const sw = trigger.querySelector('.cp-trigger-swatch');
     const lb = trigger.querySelector('.cp-trigger-label');
-    sw.style.background = hex || 'transparent';
-    sw.classList.toggle('empty', !hex);
+    const bar = trigger.querySelector('.cp-trigger-bar');
+    if (sw) { sw.style.background = hex || 'transparent'; sw.classList.toggle('empty', !hex); }
     const opt = sel.options[sel.selectedIndex];
-    lb.textContent = opt ? opt.textContent : (v ? (hex || v) : '默认');
-    trigger.title = `${opts.title || sel.title || '颜色'}：${lb.textContent}${hex ? ` ${hex}` : ''}`;
+    const text = opt ? opt.textContent : (v ? (hex || v) : '默认');
+    if (lb) lb.textContent = text;
+    if (bar) {
+      // 文字颜色图标下方色条：默认显示墨色；背景色无底色时留空（斜纹）
+      const barHex = hex || (variant === 'text' ? '#24292F' : '');
+      bar.style.background = barHex || '';
+      bar.classList.toggle('empty', !barHex);
+    }
+    trigger.setAttribute('aria-label', `${opts.title || sel.title || '颜色'}：${text}${hex ? ` ${hex}` : ''}`);
+    trigger.title = `${opts.title || sel.title || '颜色'}：${text}${hex ? ` ${hex}` : ''}`;
   }
   function applyValue(hex) {
     let val = hex || '';
     let label = '';
     if (hex) {
-      const preset = PRESETS.find(([, h]) => h.toUpperCase() === normHex(hex));
+      const preset = ALL_SWATCHES.find((s) => normHex(s.hex) === normHex(hex));
       // 优先沿用 select 中已有选项（旧语义名 primary/danger 等）；否则用 HEX 值
       const named = Object.keys(NAME_HEX).find((k) => NAME_HEX[k] === normHex(hex));
       const existingNamed = named && Array.from(sel.options).some((o) => o.value === named);
-      if (existingNamed) { val = named; label = PRESETS.find(([, h]) => h === NAME_HEX[named])?.[0] || named; }
-      else { val = ensureOption(sel, hex, preset ? preset[0] : hex); label = preset ? preset[0] : hex; }
+      if (existingNamed) { val = named; label = ALL_SWATCHES.find((s) => normHex(s.hex) === NAME_HEX[named])?.name || named; }
+      else { val = ensureOption(sel, hex, preset ? preset.name : hex); label = preset ? preset.name : hex; }
     }
     sel.value = val;
     sel.dispatchEvent(new Event('input', { bubbles: true }));
@@ -356,6 +460,7 @@ export function attachColorSelect(sel, opts = {}) {
     syncLabel();
   }
   const picker = createColorPicker({
+    wide: true,
     allowAlpha: !!opts.allowAlpha,
     allowClear: opts.allowClear !== false,
     clearLabel: opts.clearLabel || (opts.allowClear === false ? '默认' : '清除'),
@@ -368,7 +473,7 @@ export function attachColorSelect(sel, opts = {}) {
     if (openNow) {
       const cur = resolvedHex(curValue()) || (isHex(curValue()) ? curValue() : '');
       picker.open(trigger, cur);
-      picker.el.style.minWidth = '232px';
+      picker.el.style.minWidth = '320px';
     }
   });
   sel.addEventListener('change', syncLabel);

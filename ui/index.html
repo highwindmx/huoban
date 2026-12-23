@@ -85,7 +85,21 @@
       pointer-events: none; z-index: 8;
     }
     .hb-block-text { display: flex; color: var(--doc-text, #24292F); }
-    .hb-text-inner { width: 100%; align-self: center; user-select: text; outline: none; font-family: var(--doc-body-font, inherit); }
+    .hb-text-inner { width: 100%; align-self: center; user-select: text; outline: none; font-family: var(--doc-body-font, inherit); padding-left: var(--hb-indent-px, 0px); padding-right: var(--hb-indent-px, 0px); box-sizing: border-box; }
+    .hb-list-line { display: flex; align-items: baseline; column-gap: var(--hb-list-gap, 8px); }
+    .hb-list-marker { flex: 0 0 auto; white-space: pre; user-select: none; font-variant-numeric: tabular-nums; }
+    .hb-list-content { flex: 1 1 auto; min-width: 0; }
+    .hb-block-text .hb-text-inner:not([data-list="bullet"]):not([data-list="number"]) { white-space: pre-wrap; }
+    .hb-text-inner[data-list="bullet"] .hb-list-marker::before { content: "•"; }
+    .hb-text-inner[data-list="number"] { counter-reset: hb-list-no; }
+    .hb-text-inner[data-list="number"] .hb-list-marker::before { counter-increment: hb-list-no; content: counter(hb-list-no) "."; }
+    .hb-formula-block .hb-text-inner { text-align: center; font-family: Georgia, "Times New Roman", serif; font-style: italic; font-size: 48px; }
+    .hb-formula { display: inline-flex; align-items: baseline; gap: 2px; white-space: nowrap; }
+    .hb-formula-frac { display: inline-flex; flex-direction: column; vertical-align: middle; text-align: center; font-size: .78em; line-height: 1.1; }
+    .hb-formula-frac > span:first-child { border-bottom: 1px solid currentColor; padding: 0 4px 1px; }
+    .hb-formula-rad { border-top: 1px solid currentColor; padding: 0 3px; margin-left: 1px; }
+    .hb-formula-sup { font-size: .64em; vertical-align: super; }
+    .hb-formula-sub { font-size: .64em; vertical-align: sub; }
     .style-h1 .hb-text-inner { font-size: 76px; font-weight: 700; color: var(--doc-primary, #B4372A); font-family: var(--doc-title-font, inherit); }
     .style-h2 .hb-text-inner { font-size: 56px; font-weight: 650; font-family: var(--doc-title-font, inherit); }
     .style-body .hb-text-inner { font-size: 38px; line-height: 1.5; }
@@ -129,6 +143,10 @@
     }
     .hb-img-placeholder:hover { border-color: #2F5DA8; color: #2F5DA8; background: rgba(47,93,168,.06); }
     .hb-img-stroke { position: absolute; inset: 0; pointer-events: none; box-sizing: border-box; z-index: 2; }
+    /* 审阅画笔层（手写批注，位于块上方、批注气泡下方；不拦截普通指针事件） */
+    .hb-ink-layer { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 20; overflow: visible; }
+    .hb-slide.ink-mode { cursor: crosshair; }
+    .hb-slide.ink-mode * { cursor: crosshair !important; }
     /* P5 标注层（叠加在块内，随块拖动/缩放；不拦截指针事件） */
     .hb-annot-layer { position: absolute; inset: 0; pointer-events: none; z-index: 3; overflow: visible; }
     .hb-annot { position: absolute; transform: translate(-50%, -50%); font-size: 20px; line-height: 1.2; }
@@ -155,6 +173,8 @@
     }
     .hb-block-header .hb-text-inner { flex: 1; min-width: 0; width: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hb-header-page { flex-shrink: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .hb-block-pagenum { display: flex; align-items: center; justify-content: flex-end; color: var(--doc-muted, #57606A); font-size: 24px; }
+    .hb-block-pagenum .hb-text-inner { width: auto; flex: 0 1 auto; white-space: nowrap; }
     .hb-block-footer {
       display: flex; align-items: center; color: var(--doc-muted, #57606A); font-size: 22px;
       border-top: 2px solid var(--doc-rule, #D0D7DE); padding-top: 8px;
@@ -298,6 +318,7 @@
     .sd-hl .tok-num { color: #79C0FF; }
     .sd-hl .tok-fn { color: #D2A8FF; }
     .sd-hl .tok-dec { color: #E3B341; }
+    .sd-lines .sd-gutter-line { height: 19.2px; }
     .sd-lines .err-line { color: #FF7B72; font-weight: 700; text-decoration: underline; }
     .sd-status {
       flex-shrink: 0; margin: 0; padding: 7px 10px; font-size: 11px; line-height: 1.55;
@@ -383,7 +404,7 @@
     <div class="ribbon">
       <div class="ribbon-panel active" data-panel="start" role="tabpanel">
         <div class="rgroup">
-          <div class="rgroup-body" style="--rows:2">
+          <div class="rgroup-body">
             <button class="rbtn" data-cmd="new"><span class="ico">＋</span>新建</button>
             <button class="rbtn" data-cmd="open"><span class="ico">▤</span>打开</button>
             <button class="rbtn" data-cmd="save"><span class="ico">▥</span>保存</button>
@@ -401,35 +422,23 @@
         <div class="rgroup">
           <div class="rgroup-body">
             <span class="split-btn"><button class="rbtn" id="btn-add-text"><span class="ico">T</span>文本块</button><button class="rbtn split-caret" id="btn-add-text-menu" type="button" title="选择文本块类型（标题 / 内容 / 分栏）" aria-haspopup="menu" aria-label="选择文本块类型">▾</button></span>
-            <button class="rbtn" id="btn-add-image"><span class="ico">▧</span>图片块</button>
+            <span class="split-btn"><button class="rbtn" id="btn-add-image"><span class="ico">▧</span>图片块</button><button class="rbtn split-caret" id="btn-add-image-menu" type="button" title="图片块选项：新建 / 导入图片" aria-haspopup="menu" aria-label="图片块选项">▾</button></span>
             <span class="split-btn"><button class="rbtn" id="btn-add-shape" data-cmd="add-shape"><span class="ico">▭</span>形状</button><button class="rbtn split-caret" id="btn-add-shape-menu" type="button" title="选择形状 / 自定义形状" aria-haspopup="menu" aria-label="选择形状">▾</button></span>
-            <button class="rbtn" id="btn-import-image"><span class="ico">⇪</span>导入图片</button>
             <button class="rbtn" id="btn-add-table-start" data-cmd="add-table" data-label="表格块"><span class="ico">▦</span>表格块</button>
           </div>
           <div class="rgroup-title">插入</div>
         </div>
         <div class="rgroup">
-          <div class="rgroup-body" style="--rows:2">
-            <button class="rbtn" data-cmd="add-header">页眉</button>
-            <button class="rbtn" data-cmd="add-footer">页脚</button>
-            <button class="rbtn" data-cmd="add-caption">图题</button>
-            <button class="rbtn" data-cmd="add-refs">参考文献</button>
-          </div>
-          <div class="rgroup-title">版式件</div>
-        </div>
-        <div class="rgroup">
           <div class="rgroup-body">
-            <button class="rbtn" id="btn-refresh-data"><span class="ico">↻</span>刷新数据</button>
-            <button class="rbtn" id="btn-refresh-data-side"><span class="ico">⟳</span>刷新并出图</button>
-            <button class="rbtn primary" id="btn-add-source-ribbon"><span class="ico">＋</span>添加数据源</button>
-            <button class="rbtn" data-cmd="pane-data"><span class="ico">◫</span>数据源与缓存</button>
-            <button class="rbtn" data-cmd="pane-script"><span class="ico">&lt;/&gt;</span>计算脚本</button>
-            <button class="rbtn" id="btn-delete"><span class="ico">⌫</span>删除选中</button>
+            <button class="rbtn" id="btn-refresh-data" title="刷新数据与图表"><span class="ico">↻</span>刷新</button>
+            <button class="rbtn primary" id="btn-add-source-ribbon" title="添加数据源"><span class="ico">＋</span>数据源</button>
+            <button class="rbtn" data-cmd="pane-script" title="计算脚本"><span class="ico">&lt;/&gt;</span>脚本</button>
+            <button class="rbtn" id="btn-delete" title="删除选中块"><span class="ico">⌫</span>删除</button>
           </div>
           <div class="rgroup-title">编辑与数据</div>
         </div>
         <div class="rgroup">
-          <div class="rgroup-body" style="--rows:2">
+          <div class="rgroup-body">
             <button class="rbtn" id="btn-copy" data-label="复制"><span class="ico">⎘</span>复制</button>
             <button class="rbtn" id="btn-cut" data-label="剪切"><span class="ico">✂</span>剪切</button>
             <button class="rbtn" id="btn-paste" data-label="粘贴"><span class="ico">⎗</span>粘贴</button>
@@ -451,11 +460,15 @@
               <option value="quote">引用</option>
               <option value="caption">图注</option>
             </select>
+            <button class="rbtn rbtn-icon" id="btn-size-dec" title="减小字号" data-label="减小字号">A−</button>
+            <button class="rbtn rbtn-icon" id="btn-size-inc" title="加大字号" data-label="加大字号">A+</button>
             <button class="rbtn rbtn-icon" id="btn-bold" title="加粗（Ctrl+B）" data-label="加粗"><b>B</b></button>
-            <button class="rbtn rbtn-icon" id="btn-align-left" title="文本左对齐" data-label="文本左对齐"><span class="ico">⇤</span></button>
-            <button class="rbtn rbtn-icon" id="btn-align-center" title="文本居中" data-label="文本居中"><span class="ico">↔</span></button>
-            <button class="rbtn rbtn-icon" id="btn-align-right" title="文本右对齐" data-label="文本右对齐"><span class="ico">⇥</span></button>
-            <select id="text-color" class="rselect" title="文字颜色（作用于选中文本块）" data-label="颜色">
+            <button class="rbtn rbtn-icon" id="btn-italic" title="斜体（Ctrl+I）" data-label="斜体"><i>I</i></button>
+            <button class="rbtn rbtn-icon" id="btn-underline" title="下划线（Ctrl+U）" data-label="下划线"><u>U</u></button>
+            <button class="rbtn rbtn-icon" id="btn-strike" title="删除线" data-label="删除线"><s>S</s></button>
+            <button class="rbtn rbtn-icon" id="btn-sup" title="上标" data-label="上标">x²</button>
+            <button class="rbtn rbtn-icon" id="btn-sub" title="下标" data-label="下标">x₂</button>
+            <select id="text-color" class="rselect" title="文字颜色（作用于选中文字或文本块）" data-label="文字颜色">
               <option value="">墨色</option>
               <option value="primary">活字朱</option>
               <option value="info">靛蓝</option>
@@ -465,17 +478,45 @@
               <option value="purple">绛紫</option>
               <option value="gray">灰</option>
             </select>
+            <select id="text-bg" class="rselect" title="文字背景色（作用于选中文字或文本块）" data-label="背景色">
+              <option value="">无底色</option>
+              <option value="#FFF8C5">浅黄</option>
+              <option value="#DDEBF7">浅蓝</option>
+              <option value="#DAFBE4">浅绿</option>
+              <option value="#F6E3E0">浅朱</option>
+              <option value="#F3F0FF">浅紫</option>
+              <option value="#EEEEEE">浅灰</option>
+            </select>
+            <button class="rbtn rbtn-icon" id="btn-bullet" title="项目符号" data-label="项目符号"><span class="ico">•</span></button>
+            <button class="rbtn rbtn-icon" id="btn-number" title="数字编号" data-label="数字编号"><span class="ico">1.</span></button>
+            <button class="rbtn rbtn-icon" id="btn-indent-dec" title="减少缩进" data-label="减少缩进"><span class="ico">⇤</span></button>
+            <button class="rbtn rbtn-icon" id="btn-indent-inc" title="增加缩进" data-label="增加缩进"><span class="ico">⇥</span></button>
+            <button class="rbtn rbtn-icon" id="btn-align-left" title="文本左对齐" data-label="左对齐"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12M2 6.7h8M2 10.3h12M2 14h8"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-align-center" title="文本居中" data-label="居中"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12M4 6.7h8M2 10.3h12M4 14h8"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-align-right" title="文本右对齐" data-label="右对齐"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12M6 6.7h8M2 10.3h12M6 14h8"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-line-dec" title="减小行距" data-label="减小行距"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3h7M1.5 6.5h7M1.5 10h7"/><path d="M12.5 3.5v7M10.8 8.7l1.7 1.7 1.7-1.7"/><path d="M10.5 14h4"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-line-inc" title="增加行距" data-label="增加行距"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3h7M1.5 6.5h7M1.5 10h7"/><path d="M12.5 10.5v-7M10.8 5.3l1.7-1.7 1.7 1.7"/><path d="M10.5 14h4"/></svg></span></button>
+            <select id="text-line-height" class="rselect" title="行距（作用于选中文本块）" data-label="行距">
+              <option value="">默认行距</option>
+              <option value="1">1.0 倍</option>
+              <option value="1.5">1.5 倍</option>
+              <option value="2">2.0 倍</option>
+              <option value="2.5">2.5 倍</option>
+              <option value="3">3.0 倍</option>
+              <option value="custom">自定义…</option>
+            </select>
+            <input id="text-line-height-custom" class="rinput" type="number" min="0.5" max="5" step="0.05" title="自定义行距（0.5–5 倍，回车生效）" data-label="自定义行距" hidden />
           </div>
           <div class="rgroup-title">文本</div>
         </div>
         <div class="rgroup">
           <div class="rgroup-body">
-            <button class="rbtn rbtn-icon" id="btn-arr-left" title="左对齐（相对选区/画布）" data-label="左对齐"><span class="ico">⇤</span></button>
-            <button class="rbtn rbtn-icon" id="btn-arr-hcenter" title="水平居中" data-label="水平居中"><span class="ico">↔</span></button>
-            <button class="rbtn rbtn-icon" id="btn-arr-right" title="右对齐" data-label="右对齐"><span class="ico">⇥</span></button>
-            <button class="rbtn rbtn-icon" id="btn-arr-top" title="顶对齐" data-label="顶对齐"><span class="ico">⤒</span></button>
-            <button class="rbtn rbtn-icon" id="btn-arr-vcenter" title="垂直居中" data-label="垂直居中"><span class="ico">↕</span></button>
-            <button class="rbtn rbtn-icon" id="btn-arr-bottom" title="底对齐" data-label="底对齐"><span class="ico">⤓</span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-left" title="左对齐（相对选区/画布）" data-label="左对齐"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2v12"/><rect x="4.5" y="4" width="9" height="3" rx=".6"/><rect x="4.5" y="9" width="6" height="3" rx=".6"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-hcenter" title="水平居中" data-label="水平居中"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12"/><rect x="2.5" y="4" width="11" height="3" rx=".6"/><rect x="4.5" y="9" width="7" height="3" rx=".6"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-right" title="右对齐" data-label="右对齐"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M14 2v12"/><rect x="2.5" y="4" width="9" height="3" rx=".6"/><rect x="5.5" y="9" width="6" height="3" rx=".6"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-top" title="顶对齐" data-label="顶对齐"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12"/><rect x="4" y="4.5" width="3" height="9" rx=".6"/><rect x="9" y="4.5" width="3" height="6" rx=".6"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-vcenter" title="垂直居中" data-label="垂直居中"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h12"/><rect x="4" y="2.5" width="3" height="11" rx=".6"/><rect x="9" y="4.5" width="3" height="7" rx=".6"/></svg></span></button>
+            <button class="rbtn rbtn-icon" id="btn-arr-bottom" title="底对齐" data-label="底对齐"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 14h12"/><rect x="4" y="2.5" width="3" height="9" rx=".6"/><rect x="9" y="5.5" width="3" height="6" rx=".6"/></svg></span></button>
             <button class="rbtn rbtn-icon" id="btn-dist-h" title="水平等距分布（≥3 块）" data-label="水平分布"><span class="ico">⋯</span></button>
             <button class="rbtn rbtn-icon" id="btn-dist-v" title="垂直等距分布（≥3 块）" data-label="垂直分布"><span class="ico">⋮</span></button>
             <button class="rbtn rbtn-icon" id="btn-same-w" title="等宽（≥2 块）" data-label="等宽"><span class="ico">⇹</span></button>
@@ -491,8 +532,8 @@
         <div class="rgroup">
           <div class="rgroup-body">
             <button class="rbtn" id="btn-export-center" data-cmd="export-center"><span class="ico">⇩</span>导出中心</button>
-            <button class="rbtn" id="btn-export-pptx"><span class="ico">▤</span>导出 PPTX</button>
-            <button class="rbtn" id="btn-export-pdf"><span class="ico">▧</span>导出 PDF</button>
+            <button class="rbtn" id="btn-export-pptx" title="导出为 PowerPoint 演示文稿（.pptx）"><span class="ico ico-pptx"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 1.5h5.2L12.5 5v9.5h-9z"/><path d="M8.7 1.5V5h3.8"/><path d="M5.7 12V8h1.5a1.3 1.3 0 0 1 0 2.6H5.7"/></svg></span>PPTX</button>
+            <button class="rbtn" id="btn-export-pdf" title="导出为 PDF 文档"><span class="ico ico-pdf"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 1.5h5.2L12.5 5v9.5h-9z"/><path d="M8.7 1.5V5h3.8"/><path d="M5.4 12V8h1.3a1.2 1.2 0 0 1 0 2.4H5.4M9.1 8h1.1a1.4 1.4 0 0 1 0 2.8H9.1z"/></svg></span>PDF</button>
           </div>
           <div class="rgroup-title">导出</div>
         </div>
@@ -502,9 +543,8 @@
         <div class="rgroup">
           <div class="rgroup-body">
             <span class="split-btn"><button class="rbtn" data-cmd="add-text"><span class="ico">T</span>文本块</button><button class="rbtn split-caret" id="btn-add-text-menu-2" type="button" title="选择文本块类型（标题 / 内容 / 分栏）" aria-haspopup="menu" aria-label="选择文本块类型">▾</button></span>
-            <button class="rbtn" data-cmd="add-image"><span class="ico">▧</span>图片块</button>
+            <span class="split-btn"><button class="rbtn" data-cmd="add-image"><span class="ico">▧</span>图片块</button><button class="rbtn split-caret" id="btn-add-image-menu-2" type="button" title="图片块选项：新建 / 导入图片" aria-haspopup="menu" aria-label="图片块选项">▾</button></span>
             <span class="split-btn"><button class="rbtn" data-cmd="add-shape"><span class="ico">▭</span>形状</button><button class="rbtn split-caret" id="btn-add-shape-menu-2" type="button" title="选择形状 / 自定义形状" aria-haspopup="menu" aria-label="选择形状">▾</button></span>
-            <button class="rbtn" data-cmd="import-image"><span class="ico">⇪</span>导入图片</button>
             <button class="rbtn" id="btn-add-table" data-label="表格块"><span class="ico">▦</span>表格块</button>
           </div>
           <div class="rgroup-title">内容</div>
@@ -516,6 +556,7 @@
             <button class="rbtn" id="btn-add-footer">页脚</button>
             <button class="rbtn" id="btn-add-caption">图题</button>
             <button class="rbtn" id="btn-add-refs">参考文献</button>
+            <button class="rbtn" id="btn-insert-formula"><span class="ico">√</span>公式</button>
             <button class="rbtn" id="btn-apply-chrome">应用到所有页</button>
           </div>
           <div class="rgroup-title">页面与版式件</div>
@@ -527,9 +568,23 @@
           <div class="rgroup-body">
             <button class="rbtn" data-cmd="pane-review"><span class="ico">✎</span>审阅窗格</button>
             <button class="rbtn" id="btn-quick-comment"><span class="ico">✎</span>新建批注</button>
-            <button class="rbtn" id="btn-toggle-comment-bubbles" type="button" aria-pressed="true" title="显示/隐藏画布上的批注气泡"><span class="ico">◎</span>批注气泡</button>
+            <button class="rbtn active" id="btn-toggle-comment-bubbles" type="button" aria-pressed="true" title="显示/隐藏画布上的批注气泡"><span class="ico">◎</span>批注气泡</button>
           </div>
           <div class="rgroup-title">审阅</div>
+        </div>
+        <div class="rgroup">
+          <div class="rgroup-body">
+            <button class="rbtn" id="btn-ink-pen" type="button" aria-pressed="false" title="画笔：在当前页自由书写 / 圈画（Esc 退出，Ctrl+Z 撤销）"><span class="ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.9 1.9l3.2 3.2-7.6 7.6-4.2 1 1-4.2z"/><path d="M9.4 3.4l3.2 3.2"/></svg></span>画笔</button>
+            <select id="ink-color" class="rselect" data-label="画笔颜色" title="画笔颜色">
+              <option value="#CF222E">绯红</option>
+              <option value="#24292F">墨色</option>
+              <option value="#2F5DA8">靛蓝</option>
+              <option value="#1A7F37">翠绿</option>
+              <option value="#9A6700">琥珀</option>
+              <option value="#8250DF">绛紫</option>
+            </select>
+          </div>
+          <div class="rgroup-title">手写批注</div>
         </div>
         <div class="rgroup">
           <div class="rgroup-body">
@@ -559,46 +614,26 @@
       <div class="ribbon-panel" data-panel="design" role="tabpanel">
         <div class="rgroup">
           <div class="rgroup-body">
-            <span class="ribbon-field" title="默认页眉文本（{title}/{page}/{total} 可用）">页眉 <input type="text" id="layout-header-text" placeholder="新增页眉时使用" /></span>
-            <span class="ribbon-field" title="默认页脚文本（{title}/{page}/{total} 可用）">页脚 <input type="text" id="layout-footer-text" placeholder="新增页脚时使用" /></span>
-            <label class="chk ribbon-field"><input type="checkbox" id="layout-header-page" /> 右侧显示页码</label>
+            <button class="rbtn" data-cmd="add-header"><span class="ico">▤</span>页眉</button>
+            <button class="rbtn" data-cmd="add-footer"><span class="ico">▥</span>页脚</button>
+            <button class="rbtn" id="btn-insert-pagenum"><span class="ico">#</span>页码</button>
+            <button class="rbtn" data-cmd="add-caption"><span class="ico">▣</span>图题</button>
+            <button class="rbtn" data-cmd="add-refs"><span class="ico">“</span>参考文献</button>
           </div>
-          <div class="rgroup-title">默认页眉 · 页脚</div>
+          <div class="rgroup-title">版式件</div>
         </div>
         <div class="rgroup">
           <div class="rgroup-body">
             <div class="theme-cards" id="theme-cards"></div>
-            <button class="rbtn" id="btn-theme-reset" title="恢复当前主题默认配色/字体/背景">恢复默认</button>
           </div>
           <div class="rgroup-title">文档主题</div>
         </div>
         <div class="rgroup">
-          <div class="rgroup-body" style="--rows:2">
-            <label class="chk ribbon-field" title="主题主色（保存为文档级覆盖）">主色 <input type="color" id="theme-color-primary" /></label>
-            <label class="chk ribbon-field" title="正文文字色">文字 <input type="color" id="theme-color-text" /></label>
-            <label class="chk ribbon-field" title="次要文字色">次要 <input type="color" id="theme-color-muted" /></label>
-            <label class="chk ribbon-field" title="分隔线色">线 <input type="color" id="theme-color-rule" /></label>
-          </div>
-          <div class="rgroup-title">主题配色</div>
-        </div>
-        <div class="rgroup">
-          <div class="rgroup-body" style="--rows:2">
-            <label class="chk ribbon-field" title="标题中文形">标题中 <select id="theme-font-title-zh" class="rselect"><option value="serif">宋体</option><option value="sans">黑体</option></select></label>
-            <label class="chk ribbon-field" title="标题英文形">标题英 <select id="theme-font-title-en" class="rselect"><option value="serif">衬线</option><option value="sans">无衬线</option></select></label>
-            <label class="chk ribbon-field" title="正文中文形">正文中 <select id="theme-font-body-zh" class="rselect"><option value="serif">宋体</option><option value="sans">黑体</option></select></label>
-            <label class="chk ribbon-field" title="正文英文形">正文英 <select id="theme-font-body-en" class="rselect"><option value="serif">衬线</option><option value="sans">无衬线</option></select></label>
-          </div>
-          <div class="rgroup-title">主题字体</div>
-        </div>
-        <div class="rgroup">
           <div class="rgroup-body">
-            <label class="chk ribbon-field">画布背景
-              <select id="doc-bg-select" class="rselect" title="画布背景"></select>
-            </label>
-            <label class="chk ribbon-field">图片 URL <input type="text" id="doc-bg-image-url" placeholder="https://… 或 data:" style="width:100px" /></label>
-            <button class="rbtn" id="btn-doc-bg-image" title="应用图片背景">应用图片</button>
+            <button class="rbtn" id="btn-doc-bg-props" title="在右侧属性栏调整画布背景（预设 / 图片 URL）"><span class="ico">▨</span>画布背景</button>
+            <button class="rbtn" id="btn-open-doc-props" title="在右侧属性栏调整页面版式、主题配色与字体"><span class="ico">≡</span>页面设置</button>
           </div>
-          <div class="rgroup-title">画布</div>
+          <div class="rgroup-title">画布与页面</div>
         </div>
         <div class="rgroup">
           <div class="rgroup-body">
@@ -625,6 +660,7 @@
             <button class="rbtn" id="btn-browse-view" title="幻灯片浏览视图（Esc 关闭）"><span class="ico">▦</span>浏览视图</button>
             <button class="rbtn" id="btn-focus-mode" type="button" aria-pressed="false" title="隐藏标题栏/功能区/左右栏，仅保留画布（Ctrl+Shift+H，Esc 退出）"><span class="ico">⛶</span>专注模式</button>
             <button class="rbtn" id="btn-structure-dialog" type="button" title="打开页面结构（当前页块 / 占位符 / 隐藏 / 锁定）"><span class="ico">▤</span>页面结构</button>
+            <button class="rbtn" id="btn-ribbon-edit" type="button" title="进入功能区编辑模式：拖动标签页、分组与任意控件调整位置（Esc 退出）"><span class="ico">✎</span>编辑功能区</button>
           </div>
           <div class="rgroup-title">模式</div>
         </div>
@@ -674,11 +710,21 @@
         </div>
         <div class="rgroup">
           <div class="rgroup-body">
-            <span class="ribbon-field">活板 v0.0.3 · 工作台 U6 · 命令面板 Ctrl+K · 快捷键总表 F1</span>
+            <span class="ribbon-field" data-label="版本提示">活板 v0.0.4 · 工作台 U6 · 命令面板 Ctrl+K · 快捷键总表 F1</span>
           </div>
           <div class="rgroup-title">版本</div>
         </div>
       </div>
+    </div>
+
+    <!-- v0.0.4：功能区编辑模式条（仅编辑模式显示；拖动标签页 / 分组标题 / 按钮调整位置） -->
+    <div class="ribbon-edit-bar" id="ribbon-edit-bar" hidden role="toolbar" aria-label="功能区编辑模式">
+      <span class="reb-badge">编辑模式</span>
+      <span class="reb-hint">拖动标签页、分组标题或任意控件（按钮 / 下拉框 / 勾选框 / 色块）调整位置；可跨分组拖放；点「完成」或按 Esc 退出</span>
+      <span class="reb-spacer"></span>
+      <button id="btn-reb-custom" type="button" title="打开选项卡与命令的显隐 / 排序清单">显隐与排序…</button>
+      <button id="btn-reb-reset" type="button" title="恢复默认功能区布局">恢复默认</button>
+      <button id="btn-reb-done" type="button" class="primary">完成</button>
     </div>
 
     <!-- #1：母版视图工具条（整合进顶部工作区，仅在母版视图显示） -->
@@ -702,7 +748,7 @@
   <div class="shell-main">
     <aside class="left">
       <div class="left-tabs" role="tablist" aria-label="导航视图">
-        <button class="left-tab active" data-left="slides" role="tab" aria-selected="true">幻灯片</button>
+        <button class="left-tab active" data-left="slides" role="tab" aria-selected="true">幻灯</button>
         <button class="left-tab" data-left="outline" role="tab" aria-selected="false">大纲</button>
         <button class="left-tab" data-left="history" role="tab" aria-selected="false" title="历史记录（Alt+Shift+3）">历史</button>
         <button class="left-tab" data-left="review" role="tab" aria-selected="false" title="审阅 · 批注与修订（Alt+Shift+4）">审阅</button>
@@ -771,7 +817,7 @@
             <div class="welcome-recent-list" id="welcome-recent-list"><div class="hint">暂无最近文件</div></div>
           </div>
           <div class="welcome-tip">拖动块改位置 · 双击文本块改文字 · 左侧「新页」加幻灯片</div>
-          <div class="welcome-version">活板 v0.0.3</div>
+          <div class="welcome-version">活板 v0.0.4</div>
           <div class="onboard" id="onboard" hidden>
             <div class="ob-step" id="ob-step"></div>
             <div class="ob-actions">
@@ -800,15 +846,50 @@
         <button class="rail-btn" data-pane="code" aria-pressed="false" title="代码（Alt+2）"><span class="rico">◫</span><span class="rtxt">代码</span></button>
         <button class="rail-btn" data-pane="annot" aria-pressed="false" title="标注（Alt+3）"><span class="rico">◎</span><span class="rtxt">标注</span></button>
         <button class="rail-btn" data-pane="refs" aria-pressed="false" title="文献（Alt+5）"><span class="rico">“</span><span class="rtxt">文献</span></button>
-        <div class="rail-sep" role="separator" aria-label="页面特异"></div>
-        <button class="rail-btn" data-pane="annot-rule" aria-pressed="false" title="标注规则·本页（Alt+4）"><span class="rico">▤</span><span class="rtxt">标注规则</span></button>
-
       </div>
       <div class="pane-wrap" id="pane-wrap">
         <section class="task-pane active" data-pane="props" role="tabpanel" aria-label="属性">
           <div class="pane-head"><h2>属性</h2><button class="pane-close" data-pane-close title="收起窗格" aria-label="收起属性窗格">✕</button></div>
           <div class="pane-body">
-            <div id="block-opt-hint" class="hint">未选中块时下方显示本页结构；选中块后显示对应类型的属性与精确位置。</div>
+            <div id="block-opt-hint" class="hint">在画布上选中元素后，在此编辑该元素的属性。</div>
+
+            <div id="prop-doc" style="display:none">
+              <div class="pane-section-head">
+                <span class="pane-section-title" id="prop-doc-title">文档设置</span>
+                <button type="button" id="btn-prop-doc-close" class="pane-mini" title="收起文档设置" aria-label="收起文档设置">收起</button>
+              </div>
+              <div id="prop-doc-layout">
+                <div class="pane-section-title">页面版式</div>
+                <div class="row"><label>默认页眉</label><input type="text" id="layout-header-text" placeholder="新增页眉时使用" style="flex:1;min-width:0" title="默认页眉文本（{title}/{page}/{total} 可用）" /></div>
+                <div class="row"><label>默认页脚</label><input type="text" id="layout-footer-text" placeholder="新增页脚时使用" style="flex:1;min-width:0" title="默认页脚文本（{title}/{page}/{total} 可用）" /></div>
+                <div class="prop-btn-grid">
+                  <button type="button" id="btn-prop-insert-pagenum" title="在当前页插入页码块（位置在选中后调整）">插入页码</button>
+                </div>
+              </div>
+              <div id="prop-doc-bg">
+                <div class="pane-section-title">画布背景</div>
+                <div class="row"><label>预设</label><select id="doc-bg-select" style="flex:1;min-width:0" title="画布背景"></select></div>
+                <div class="row"><label>图片 URL</label><input type="text" id="doc-bg-image-url" placeholder="https://… 或 data:" style="flex:1;min-width:0" /></div>
+                <div class="prop-btn-grid">
+                  <button type="button" id="btn-doc-bg-image" title="应用图片背景">应用图片背景</button>
+                </div>
+              </div>
+              <div id="prop-doc-theme">
+                <div class="pane-section-title">主题配色</div>
+                <div class="row"><label>主色</label><input type="color" id="theme-color-primary" style="flex:1;min-width:0" title="主题主色（保存为文档级覆盖）" /></div>
+                <div class="row"><label>文字</label><input type="color" id="theme-color-text" style="flex:1;min-width:0" title="正文文字色" /></div>
+                <div class="row"><label>次要</label><input type="color" id="theme-color-muted" style="flex:1;min-width:0" title="次要文字色" /></div>
+                <div class="row"><label>线</label><input type="color" id="theme-color-rule" style="flex:1;min-width:0" title="分隔线色" /></div>
+                <div class="pane-section-title">主题字体</div>
+                <div class="row"><label>标题中</label><select id="theme-font-title-zh" style="flex:1;min-width:0" title="标题中文形"><option value="serif">宋体</option><option value="sans">黑体</option></select></div>
+                <div class="row"><label>标题英</label><select id="theme-font-title-en" style="flex:1;min-width:0" title="标题英文形"><option value="serif">衬线</option><option value="sans">无衬线</option></select></div>
+                <div class="row"><label>正文中</label><select id="theme-font-body-zh" style="flex:1;min-width:0" title="正文中文形"><option value="serif">宋体</option><option value="sans">黑体</option></select></div>
+                <div class="row"><label>正文英</label><select id="theme-font-body-en" style="flex:1;min-width:0" title="正文英文形"><option value="serif">衬线</option><option value="sans">无衬线</option></select></div>
+                <div class="prop-btn-grid">
+                  <button type="button" id="btn-theme-reset" title="恢复当前主题默认配色/字体/背景">恢复默认主题</button>
+                </div>
+              </div>
+            </div>
 
             <div id="prop-ctx" style="display:none">
               <div class="prop-ctx-head"><span class="pane-section-title" id="prop-ctx-title">块属性</span><span id="prop-ctx-id" class="prop-id"></span></div>
@@ -835,20 +916,22 @@
                 </select>
               </div>
               <div class="row"><label class="chk"><input type="checkbox" id="prop-lock" /> 锁定块</label></div>
-              <!-- #12：统一内容来源（文本/图片/表格块通用） -->
-              <div class="pane-section-title">内容来源</div>
-              <div class="row"><label>来源</label>
-                <select id="opt-source-kind" style="flex:1;min-width:0" title="块内容的来源方式">
-                  <option value="manual">手动编辑</option>
-                  <option value="script">脚本生成</option>
-                  <option value="data">数据源</option>
-                </select>
-              </div>
-              <div id="opt-source-script-row" style="display:none">
-                <div class="row"><label>脚本</label><select id="opt-source-script" style="flex:1;min-width:0"></select></div>
-                <div class="row"><label>产物</label><input type="text" id="opt-source-output" style="flex:1;min-width:0" placeholder="留空用默认路径" /></div>
-                <div class="hint">脚本通过 HUOBAN_OUTPUT 写出；文本取 .text，图片取 .asset/.svg，表格取 .columns/.rows</div>
-                <div class="prop-btn-grid"><button id="opt-source-run" class="primary">运行并刷新</button></div>
+              <!-- #12：统一内容来源（文本/图片/表格/图表块通用） -->
+              <div id="opt-source-box">
+                <div class="pane-section-title">内容来源</div>
+                <div class="row"><label>来源</label>
+                  <select id="opt-source-kind" style="flex:1;min-width:0" title="块内容的来源方式">
+                    <option value="manual">手动编辑</option>
+                    <option value="script">脚本生成</option>
+                    <option value="data">数据源</option>
+                  </select>
+                </div>
+                <div id="opt-source-script-row" style="display:none">
+                  <div class="row"><label>脚本</label><select id="opt-source-script" style="flex:1;min-width:0"></select></div>
+                  <div class="row"><label>产物</label><input type="text" id="opt-source-output" style="flex:1;min-width:0" placeholder="留空用默认路径" /></div>
+                  <div class="hint">脚本通过 HUOBAN_OUTPUT 写出；文本取 .text，图片取 .asset/.svg，表格取 .columns/.rows</div>
+                  <div class="prop-btn-grid"><button id="opt-source-run" class="primary">运行并刷新</button></div>
+                </div>
               </div>
             </div>
 
@@ -900,6 +983,7 @@
                 <button id="opt-align-center" title="居中">居中</button>
                 <button id="opt-align-right" title="右对齐">右对齐</button>
               </div>
+              <div class="row"><label>列表间距</label><input type="number" id="opt-list-gap" min="0" max="60" step="1" style="width:64px" title="项目符号/编号与文字的间距（px）" /><span class="hint" style="margin:0 0 0 6px">px</span></div>
             </div>
 
             <div id="opt-image" style="display:none">
@@ -1032,7 +1116,18 @@
             </div>
             <div id="opt-header" style="display:none">
               <div class="pane-section-title">页眉</div>
-              <div class="row"><label class="chk"><input type="checkbox" id="opt-header-page" /> 右侧显示页码</label></div>
+              <div class="row"><label>文本</label><input type="text" id="opt-header-text" style="flex:1;min-width:0" placeholder="页眉文本（{title}/{page}/{total}）" /></div>
+              <div class="hint">双击画布也可直接编辑。</div>
+            </div>
+            <div id="opt-footer" style="display:none">
+              <div class="pane-section-title">页脚</div>
+              <div class="row"><label>文本</label><input type="text" id="opt-footer-text" style="flex:1;min-width:0" placeholder="页脚文本（{page}/{total}）" /></div>
+              <div class="hint">双击画布也可直接编辑。</div>
+            </div>
+            <div id="opt-pagenum" style="display:none">
+              <div class="pane-section-title">页码</div>
+              <div class="row"><label>文本</label><input type="text" id="opt-pagenum-text" style="flex:1;min-width:0" placeholder="第 {page} / {total} 页" /></div>
+              <div class="hint">可用占位符 {page} 当前页、{total} 总页数；位置用上方 X/Y/宽/高调整。</div>
             </div>
             <div id="opt-refs" style="display:none">
               <div class="pane-section-title">参考文献</div>
@@ -1046,77 +1141,67 @@
         <section class="task-pane" data-pane="code" role="tabpanel" aria-label="代码">
           <div class="pane-head"><h2>代码</h2><button class="pane-close" data-pane-close title="收起窗格" aria-label="收起窗格">✕</button></div>
           <div class="pane-body">
-            <div class="hint" id="code-empty-hint">代码栏描述当前选中块的内容生产链路：输入与脚本 → 输出内容。</div>
+            <div class="hint" id="code-empty-hint">代码栏配置当前选中块的内容生产链路：输入 → 脚本 → 输出。</div>
 
-            <div class="pane-section-head"><span class="pane-section-title">输入与脚本</span></div>
+            <div class="pane-section-head"><span class="pane-section-title">输入</span></div>
             <div class="row"><label>内容来源</label>
               <select id="cm-source-kind" style="flex:1;min-width:0">
                 <option value="manual">手动编辑</option>
-                <option value="data">数据源</option>
                 <option value="script">脚本生成</option>
               </select>
             </div>
-            <div class="row"><label>输入源</label>
-              <select id="cm-input-source" style="flex:1;min-width:0"><option value="">（无 · 使用块内数据）</option></select>
-              <button id="btn-manage-inputs" type="button" title="管理输入数据源（外部 / 内嵌表 / 预览）">管理输入…</button>
+            <div id="cm-input-options" hidden>
+              <div class="row"><label class="chk"><input type="checkbox" id="cm-use-inline" /> 使用内置数据表</label></div>
+              <div class="row" id="cm-inline-row" hidden>
+                <button id="btn-manage-inputs" type="button" style="flex:1" title="打开内置数据源管理窗：新增 / 编辑 / 删除 / 选中内嵌表并配置变量名">管理内置数据表…</button>
+              </div>
+              <div id="cm-inline-summary" class="cm-inline-summary muted" hidden></div>
             </div>
-            <div id="cm-input-vars" class="cm-vars"><span class="hint">选择块与脚本后显示可用输入变量。</span></div>
-            <div class="row"><label>脚本</label>
-              <select id="ds-script" style="flex:1;min-width:0"><option value="">（不使用脚本 · 内置渲染）</option></select>
-            </div>
-            <div class="row" style="gap:4px">
-              <button id="btn-script-edit" style="flex:1">编辑脚本</button>
-              <button id="btn-script-new" style="flex:1">新建空白</button>
-              <button id="btn-script-run-pane" class="primary" style="flex:1">运行</button>
-            </div>
-            <div class="row"><label>状态</label><span id="sp-run-state" class="badge muted">就绪</span></div>
-            <div id="script-bind-hint" class="sp-bind-hint muted">—</div>
-            <div class="sp-output-head">
-              <button id="btn-sp-output-toggle" class="sp-fold" aria-expanded="false">▸ 运行输出</button>
-              <button id="sp-error-line" class="sp-err-line" hidden>跳到错误行</button>
-            </div>
-            <div id="sp-output" class="sp-output" hidden><pre id="sp-output-body" class="muted">暂无运行记录</pre></div>
-            <div class="row"><span id="script-status" class="muted">—</span></div>
+            <div id="cm-input-vars" class="cm-vars" hidden><span class="hint">选择块与脚本后显示可用输入变量。</span></div>
 
-            <div class="pane-section-head"><span class="pane-section-title">输出内容</span></div>
-            <div class="row"><label>输出形式</label>
-              <select id="cm-output-form" style="flex:1;min-width:0">
-                <option value="">自动（按块类型）</option>
-                <option value="text">文字</option>
-                <option value="image">图形</option>
-                <option value="table">表格</option>
-              </select>
+            <div id="cm-script-section" hidden>
+              <div class="pane-section-head"><span class="pane-section-title">脚本</span></div>
+              <div class="row"><label>脚本</label>
+                <select id="ds-script" style="flex:1;min-width:0"><option value="">（请选择或新建脚本）</option></select>
+              </div>
+              <div class="row" style="gap:4px">
+                <button id="btn-script-new" style="flex:1">新建空白</button>
+                <button id="btn-script-edit" style="flex:1">编辑脚本</button>
+                <button id="btn-script-run-pane" class="primary" style="flex:1">运行</button>
+              </div>
+              <div class="row"><label>状态</label><span id="sp-run-state" class="badge muted">就绪</span></div>
+              <div id="script-bind-hint" class="sp-bind-hint muted">—</div>
+              <div class="sp-output-head">
+                <button id="sp-error-line" class="sp-err-line" hidden>跳到错误行</button>
+              </div>
+              <div id="sp-output" class="sp-output"><pre id="sp-output-body" class="muted">暂无运行记录</pre></div>
+              <div class="row"><span id="script-status" class="muted">—</span></div>
             </div>
-            <div class="row"><label>展示变量</label><input type="text" id="cm-display-var" style="flex:1;min-width:0" placeholder="留空用默认（text / asset / columns+rows）" /></div>
-            <div class="row"><label>产物路径</label>
-              <input type="text" id="cm-output-path" style="flex:1;min-width:0" placeholder="cache/script-output/…json" />
-              <button id="btn-cm-copy-path" type="button" class="pane-mini" title="复制产物路径">复制</button>
-              <button id="btn-cm-reset-path" type="button" class="pane-mini" title="重置为默认产物路径">重置</button>
-            </div>
-            <div class="pane-section-head"><span class="pane-section-title">预览</span><span id="cm-run-time" class="muted">—</span></div>
-            <div id="cm-preview" class="cm-preview"><div class="hint">尚无产物。选择数据源/脚本后点「运行并刷新」。</div></div>
-            <div class="row" style="gap:4px">
-              <button id="btn-cm-run" class="primary" style="flex:1">运行并刷新</button>
-              <button id="btn-cm-rerender" style="flex:1">重新渲染</button>
-              <button id="btn-cm-open-script" style="flex:1">打开脚本</button>
-            </div>
-          </div>
-        </section>
 
-        <section class="task-pane" data-pane="annot-rule" role="tabpanel" aria-label="标注规则">
-          <div class="pane-head"><h2>标注规则</h2><button class="pane-close" data-pane-close title="收起窗格" aria-label="收起标注规则窗格">✕</button></div>
-          <div class="pane-body">
-            <div class="hint">本页规则摘要（页面特异）；完整规则管理器在「审阅」选项卡。</div>
-            <div class="pane-section-head"><span class="pane-section-title">本页规则</span><button id="btn-page-rule-add" class="pane-mini" title="为选中块添加一条本页标注规则">＋ 添加本页规则</button></div>
-            <div id="page-rule-list" class="sm-list"><div class="hint">本页暂无标注规则。</div></div>
-            <div class="row"><button id="btn-open-rule-manager" style="width:100%" title="打开完整规则管理器（审阅选项卡）">打开规则管理器…</button></div>
+            <div class="pane-section-head" id="cm-output-head"><span class="pane-section-title">输出</span><span id="cm-run-time" class="muted">—</span></div>
+            <div id="cm-output-section">
+              <div class="row"><label>输出形式</label>
+                <select id="cm-output-form" style="flex:1;min-width:0">
+                  <option value="">自动（按块类型）</option>
+                  <option value="text">文字</option>
+                  <option value="image">图形</option>
+                  <option value="table">表格</option>
+                </select>
+              </div>
+              <div class="row"><label>展示变量</label><input type="text" id="cm-display-var" style="flex:1;min-width:0" placeholder="留空用默认（text / asset / columns+rows）" /></div>
+              <div class="row"><label>产物路径</label>
+                <input type="text" id="cm-output-path" style="flex:1;min-width:0" placeholder="cache/script-output/…json" />
+                <button id="btn-cm-copy-path" type="button" class="pane-mini" title="复制产物路径">复制</button>
+                <button id="btn-cm-reset-path" type="button" class="pane-mini" title="重置为默认产物路径">重置</button>
+              </div>
+            </div>
           </div>
         </section>
 
         <section class="task-pane" data-pane="annot" role="tabpanel" aria-label="标注">
           <div class="pane-head"><h2>标注</h2><button class="pane-close" data-pane-close title="收起窗格" aria-label="收起标注窗格">✕</button></div>
           <div class="pane-body">
-            <div class="annot-cur" id="an-current-target">未选中块：显示本页全部规则</div>
+            <div class="annot-cur" id="an-current-target">未选中块：显示本页规则</div>
             <div class="hint">数据块按公式，文字按匹配，图片按属性；上方规则优先。完整管理在「审阅 → 规则管理器…」。</div>
             <div class="row"><label>模板</label>
               <select id="an-template" style="flex:1;min-width:0">
@@ -1183,6 +1268,13 @@
             <div class="row an-only-data an-only-text"><label>标签</label><input type="text" id="an-label" style="flex:1;min-width:0" placeholder="峰值" /></div>
             <div class="row an-only-data"><label>颜色</label><input type="text" id="an-fill" style="flex:1;min-width:0" placeholder="#FFE5E5" /></div>
             <div class="row"><button id="btn-add-rule" class="primary" style="width:100%">添加规则</button></div>
+            <div class="pane-section-head an-list-head">
+              <span class="pane-section-title">规则列表</span>
+              <span class="an-filter-group" role="group" aria-label="规则范围">
+                <button type="button" id="an-filter-page" class="pane-mini active" aria-pressed="true" title="未选中块时只列出本页规则">本页</button>
+                <button type="button" id="an-filter-all" class="pane-mini" aria-pressed="false" title="未选中块时列出全部规则">全部</button>
+              </span>
+            </div>
             <div id="rule-list" class="rule-list"></div>
             <div class="row"><button id="btn-annot-open-manager" style="width:100%" title="打开完整规则管理器（审阅选项卡）">规则管理器…</button></div>
             <div class="row"><span id="an-status" class="muted">—</span></div>
@@ -1390,10 +1482,11 @@
       <h2>自定义功能区</h2>
       <button class="dialog-close" id="btn-ribbon-close" type="button" title="关闭" aria-label="关闭自定义功能区">✕</button>
     </div>
-    <div class="hint">勾选控制显隐，↑ / ↓ 调整顺序；改动立即生效并写入界面状态（不写进 .hb 文档）。</div>
+    <div class="hint">勾选控制显隐，↑ / ↓ 调整顺序；也可点「拖放编辑…」直接在功能区上拖动标签页、分组与按钮。改动立即生效并写入界面状态（不写进 .hb 文档）。</div>
     <div class="rc-grid" id="rc-body"></div>
     <div class="rc-foot">
       <span class="hint" id="rc-hint"></span>
+      <button id="btn-ribbon-edit-direct" type="button" title="关闭本窗口并在功能区上直接拖动调整">拖放编辑…</button>
       <button id="btn-ribbon-reset">恢复默认</button>
       <button id="btn-ribbon-done" class="primary">完成</button>
     </div>
@@ -1419,50 +1512,36 @@
   </div>
 </div>
 <div class="shape-menu" id="shape-menu" role="menu" aria-label="形状选择" hidden></div>
+<div class="shape-menu sm-menu" id="image-add-menu" role="menu" aria-label="图片块选项" hidden>
+  <button type="button" class="sm-item" data-image-action="new" role="menuitem"><span class="ico">▧</span><span>新建图片块</span><span class="sm-item-desc">空占位块</span></button>
+  <button type="button" class="sm-item" id="btn-import-image" role="menuitem"><span class="ico">⇪</span><span>导入图片…</span><span class="sm-item-desc">选择本地文件</span></button>
+</div>
 <div class="shape-menu sm-menu" id="text-add-menu" role="menu" aria-label="文本块类型" hidden></div>
 
-<!-- V5.1 R31/§4.2：输入数据源管理弹窗（管理输入…；原数据页数据源/预览/添加/内嵌表迁入） -->
+<!-- 内置数据源管理弹窗：仅管理内嵌数据表（新增/编辑/删除/选中/变量名） -->
 <div class="dialog-backdrop" id="input-manager-dialog" hidden>
-  <div class="dialog dialog-inputs" role="dialog" aria-modal="true" aria-label="管理输入数据源">
+  <div class="dialog dialog-inputs dialog-inline-src" role="dialog" aria-modal="true" aria-label="内置数据源管理">
     <div class="dialog-head">
-      <h2>管理输入数据源</h2>
+      <h2>内置数据源管理</h2>
       <button class="dialog-close" id="btn-inputs-close" type="button" title="关闭" aria-label="关闭数据源管理">✕</button>
     </div>
-    <div class="dialog-body">
-      <div class="hint">数据源是脚本与内置图表的输入：外部 CSV / JSON / XLSX，或随包内嵌的数据表。</div>
-      <div class="pane-section-head"><span class="pane-section-title">脚本</span><button id="btn-sm-new" class="pane-mini" title="新建空白脚本">＋ 新建</button></div>
-      <div id="sm-script-list" class="sm-list"><div class="hint">暂无脚本 · 点「新建」或在「脚本」标签插入模板。</div></div>
-      <div class="pane-section-head"><span class="pane-section-title">产物</span><span id="sm-output-count" class="muted">0</span></div>
-      <div id="sm-output-list" class="sm-list"><div class="hint">暂无产物 · 运行脚本生成图 / 表 / 文本后在此列出。</div></div>
-
-      <div class="pane-section-head"><span class="pane-section-title">脚本输入 · 数据源</span><button id="btn-add-source" class="pane-mini" title="引用外部 CSV / JSON / XLSX">＋ 外部</button><button id="btn-add-inline-source" class="pane-mini" title="新建内嵌数据表">＋ 内嵌表</button></div>
-      <div id="source-list" class="source-list"><div class="hint">还没有数据源。点「＋ 外部」选择 CSV 开始。</div></div>
-      <div id="source-error" class="source-error" hidden></div>
-
-      <div class="pane-section-head"><span class="pane-section-title">数据预览</span><span id="source-preview-meta" class="muted">—</span></div>
-      <div id="source-preview" class="source-preview"><div class="hint">暂无数据视图。</div></div>
-      <div id="source-fields" class="field-chips"></div>
-
-      <div class="pane-section-title">图表映射（快速出图）</div>
-      <div class="row"><label>数据文件</label>
-        <span id="ds-file-name" class="file-pill" title="未选择 CSV">未选择</span>
-        <button id="btn-pick-csv" title="选择数据文件">选择…</button>
+    <div class="dialog-body il-wrap" id="il-inline-panel">
+      <div class="il-side">
+        <div class="il-side-head">
+          <span class="pane-section-title">内嵌表</span>
+          <button id="btn-add-inline-source" type="button" class="pane-mini" title="新建内嵌数据表">＋ 新增</button>
+        </div>
+        <div id="inline-table-list" class="il-list"><div class="hint">还没有内嵌表。点「＋ 新增」创建。</div></div>
+        <div class="hint il-tip">变量名供脚本引用：运行时自动用 pandas.read_csv 读入为同名变量。</div>
       </div>
-      <div class="row"><label>类型</label>
-        <select id="ds-chart-type" style="flex:1;min-width:0">
-          <option value="bar">柱状</option><option value="hbar">条形</option><option value="line">折线</option>
-          <option value="area">面积</option><option value="pie">饼图</option>
-          <option value="stacked-bar">堆叠柱</option><option value="combo">柱线组合</option>
-          <option value="scatter">散点</option><option value="waterfall">瀑布</option>
-        </select>
+      <div class="il-main" id="inline-editor">
+        <div class="hint">选择或新增一个内嵌表后，可编辑表名、变量名与单元格。</div>
       </div>
-      <div class="row"><label>标签列</label><input type="text" id="ds-label" style="flex:1;min-width:0" value="region" /></div>
-      <div class="row"><label>数值列</label><input type="text" id="ds-value" style="flex:1;min-width:0" value="revenue" /></div>
-      <div class="row"><button class="primary" data-cmd="refresh-side" style="width:100%">刷新数据并出图</button></div>
-      <div class="row"><label class="chk"><input type="checkbox" id="ds-watch" checked /> 监听文件变化自动刷新</label></div>
-      <div class="row"><span id="watch-status" class="muted">未监听</span></div>
-      <div class="row"><span id="dv-status" class="muted">—</span></div>
-      <div class="row"><button id="btn-add-table-from-data" style="width:100%">用当前数据视图插入表格块</button></div>
+    </div>
+    <div class="dialog-foot il-foot">
+      <span id="il-status" class="muted"></span>
+      <span style="flex:1"></span>
+      <button id="btn-il-done" type="button" class="primary">完成</button>
     </div>
   </div>
 </div>
@@ -1532,7 +1611,7 @@
   <button id="mini-italic" title="斜体（Ctrl+I）"><i>I</i></button>
   <button id="mini-underline" title="下划线（Ctrl+U）"><u>U</u></button>
   <button id="mini-strike" title="删除线"><s>S</s></button>
-  <button id="mini-clear" title="清除行内格式">清</button>
+  <button id="mini-clear" title="清除所选文字的行内格式（保留文字）">清</button>
   <select id="mini-size" title="字号（pt）" aria-label="字号">
     <option value="">继承</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="14">14</option><option value="16">16</option><option value="18">18</option><option value="20">20</option><option value="22">22</option><option value="24">24</option><option value="26">26</option><option value="28">28</option><option value="32">32</option><option value="36">36</option><option value="48">48</option><option value="64">64</option>
   </select>
@@ -1547,6 +1626,24 @@
   </select>
   <button id="mini-copy" title="复制（Ctrl+C）">复制</button>
   <button id="mini-delete" title="删除">删除</button>
+</div>
+
+<!-- 插入 / 编辑公式 -->
+<div class="dialog-backdrop" id="formula-dialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-label="插入公式">
+    <div class="dialog-head">
+      <h2 id="formula-title">插入公式</h2>
+      <button class="dialog-close" id="btn-formula-close" type="button" title="关闭" aria-label="关闭公式对话框">✕</button>
+    </div>
+    <div class="row"><label for="formula-input">LaTeX</label><input type="text" id="formula-input" style="flex:1;min-width:0" placeholder="例如 E = mc^2 或 \frac{a}{b}" /></div>
+    <div class="hint">支持 \frac{a}{b}、\sqrt{x}、x^2、\alpha 等常用片段；复杂公式按源码显示</div>
+    <div class="formula-preview" id="formula-preview"></div>
+    <div class="rc-foot">
+      <span class="hint" id="formula-hint"></span>
+      <button id="btn-formula-cancel" type="button">取消</button>
+      <button id="btn-formula-confirm" class="primary" type="button">插入</button>
+    </div>
+  </div>
 </div>
 
 <!-- U3 添加数据源向导 -->
@@ -1641,6 +1738,7 @@
       <span class="sd-title" id="sd-title">脚本编辑器（未打开脚本）</span>
       <button class="sd-close" id="btn-script-close" title="关闭脚本编辑器" aria-label="关闭脚本编辑器">✕</button>
       <span class="sd-actions">
+        <button id="btn-script-rename" title="重命名当前脚本（文档内重名检查）">重命名</button>
         <button id="btn-script-save" title="写入包内 scripts/（再点顶栏「保存」写进 .hb）">保存脚本</button>
         <button id="btn-script-run" class="primary" title="保存并运行脚本，刷新当前页图表">运行并出图</button>
       </span>

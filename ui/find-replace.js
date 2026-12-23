@@ -6,6 +6,11 @@ function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+// 文本块正在就地编辑时，Esc 应优先让编辑器取消本次编辑，不被查找面板吞掉。
+function isTextEditing() {
+  return !!document.querySelector('.hb-text-inner[contenteditable="true"]');
+}
+
 function fieldText(doc, slide, hit) {
   if (hit.field === 'notes') return String(slide.notes ?? '');
   const b = (slide.blocks || []).find((x) => x.id === hit.blockId);
@@ -50,7 +55,7 @@ export function collectHits(doc, query, scope = 'all', current = 0) {
     if (!slide) continue;
     if (scope === 'notes') { add(i, slide, 'notes', '', slide.notes || ''); continue; }
     for (const b of slide.blocks || []) {
-      if (!b || !['text', 'header', 'footer', 'caption', 'shape', 'table'].includes(b.type)) continue;
+      if (!b || !['text', 'header', 'footer', 'pagenum', 'caption', 'shape', 'table'].includes(b.type)) continue;
       const c = b.content || {};
       if (b.type === 'table') {
         try {
@@ -246,9 +251,10 @@ export function initFindReplace(hooks = {}) {
     if (!open) prevLeft = window.__shell?.getLeft?.() || 'slides';
     open = true;
     overlay.hidden = false;
-    hooks.showFind?.();
+    if ((window.__shell?.getLeft?.() || '') !== 'find') hooks.showFind?.();
     const d = doc();
     if (d && q.value.trim()) search({ keep: true });
+    else renderResults();
     setTimeout(() => { q.focus(); q.select(); }, 0);
     if (replaceMode) setTimeout(() => rep.focus(), 0);
   }
@@ -274,15 +280,16 @@ export function initFindReplace(hooks = {}) {
   });
   q.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); if (!hits.length) search(); else jumpToHit((active + 1) % hits.length); }
-    if (e.key === 'Escape') { e.preventDefault(); hide(); }
+    if (e.key === 'Escape' && !isTextEditing()) { e.preventDefault(); hide(); }
   });
-  rep.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); hide(); } });
+  rep.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !isTextEditing()) { e.preventDefault(); hide(); } });
   scope.addEventListener('change', () => search());
   document.getElementById('btn-find-close')?.addEventListener('click', () => hide());
 
   window.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && open) {
+      if (isTextEditing()) return; // 让位给编辑器的 Esc 取消编辑
       e.preventDefault(); e.stopImmediatePropagation();
       hide();
       return;

@@ -7,7 +7,7 @@ use serde::ser::SerializeStruct;
 
 pub const FORMAT: &str = "hb";
 pub const FORMAT_VERSION: u32 = 1;
-pub const APP_VERSION: &str = "0.0.3";
+pub const APP_VERSION: &str = "0.0.4";
 
 pub const FILE_MANIFEST: &str = "manifest.json";
 pub const FILE_CONTENT: &str = "content.json";
@@ -149,6 +149,9 @@ pub struct Slide {
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
+    /// 审阅画笔：手写批注笔迹数组（归一化坐标；缺省不写出，旧包零迁移）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ink: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -162,6 +165,9 @@ pub struct Source {
     /// U3：界面显示名称（缺省为空，前端回退文件名/源 ID）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// 内嵌表（type=inline）在脚本中的变量名（默认 df1/df2…；运行时以 pandas.read_csv 读入）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variable: String,
     #[serde(rename = "type")]
     pub source_type: String,
     /// 冻结快照源（模板内置数据）可无外部路径。
@@ -442,6 +448,7 @@ impl Document {
                     layout_id: None,
                     hidden: false,
                     section: None,
+                    ink: None,
                 }],
             },
             annotations: Annotations { rules: vec![] },

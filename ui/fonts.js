@@ -32,17 +32,42 @@ export async function loadSystemFonts(invokeFn) {
   return FALLBACK.map((f) => ({ family: f, displayName: f }));
 }
 
-/** 把字体列表填入 <select>（保留首项「继承」） */
+// 置顶字体（最近使用 + 当前文档用到的字体，最多 8 个；由 app.js 维护）
+let pinnedFamilies = [];
+export function setPinnedFonts(list) {
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const fam = String(raw || '').trim();
+    if (fam && !out.includes(fam)) out.push(fam);
+    if (out.length >= 8) break;
+  }
+  pinnedFamilies = out;
+}
+export function getPinnedFonts() { return pinnedFamilies.slice(); }
+
+/** 把字体列表填入 <select>（保留首项「继承」；置顶字体单独成组排在最前） */
 export function fillFontSelect(sel, fonts, current = '') {
   if (!sel) return;
   const opts = ['<option value="">继承主题字体</option>'];
   const list = (fonts && fonts.length) ? fonts : FALLBACK.map((f) => ({ family: f, displayName: f }));
-  for (const f of list) {
-    const fam = typeof f === 'string' ? f : f.family;
-    const name = typeof f === 'string' ? f : (f.displayName || f.family);
-    opts.push(`<option value="${escAttr(fam)}">${escHtml(name)}</option>`);
+  const famOf = (f) => (typeof f === 'string' ? f : f.family);
+  const nameOf = (f) => (typeof f === 'string' ? f : (f.displayName || f.family));
+  const byFam = new Map(list.map((f) => [famOf(f), nameOf(f)]));
+  const known = new Set(byFam.keys());
+  const pinned = pinnedFamilies.filter((fam) => known.has(fam) || fam === current);
+  const pinSet = new Set(pinned);
+  if (pinned.length) {
+    opts.push('<optgroup label="最近 / 文档字体">');
+    for (const fam of pinned) opts.push(`<option value="${escAttr(fam)}">${escHtml(byFam.get(fam) || fam)}</option>`);
+    opts.push('</optgroup><optgroup label="所有字体">');
   }
-  if (current && !list.some((f) => (typeof f === 'string' ? f : f.family) === current)) {
+  for (const f of list) {
+    const fam = famOf(f);
+    if (pinSet.has(fam)) continue;
+    opts.push(`<option value="${escAttr(fam)}">${escHtml(nameOf(f))}</option>`);
+  }
+  if (pinned.length) opts.push('</optgroup>');
+  if (current && !known.has(current) && !pinSet.has(current)) {
     opts.push(`<option value="${escAttr(current)}">${escHtml(current)}</option>`);
   }
   sel.innerHTML = opts.join('');

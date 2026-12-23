@@ -156,9 +156,13 @@ def _run_xml(run) -> str:
     attrs.append('dirty="0"')
     color = _hex_color(run.get("color"), "24292F")
     font = _attr(run.get("font") or DEFAULT_FONT)
+    highlight = ""
+    if run.get("highlight"):
+        highlight = f'<a:highlight><a:srgbClr val="{_hex_color(run.get("highlight"), "FFF8C5")}"/></a:highlight>'
     return (
         f'<a:r><a:rPr {" ".join(attrs)}>'
         f'<a:solidFill><a:srgbClr val="{color}"/></a:solidFill>'
+        f'{highlight}'
         f'<a:latin typeface="{font}"/><a:ea typeface="{font}"/><a:cs typeface="{font}"/>'
         f'{_hlink_xml(run)}'
         f'</a:rPr><a:t xml:space="preserve">{_esc(run.get("text", ""))}</a:t></a:r>'

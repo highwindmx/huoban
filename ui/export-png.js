@@ -4,6 +4,7 @@
 import { docThemeVars } from './theme.js';
 import { buildCitationIndex } from './references.js';
 import { embeddedFontVars } from './font-embed.js';
+import { renderInkLayer } from './ink.js';
 
 let cachedCss = null;
 
@@ -35,6 +36,7 @@ export async function renderSlidePng(doc, dataView, pageIndex, scale, renderBloc
   const ctx = { slideId: slide.id, pageIndex, total, slide, doc, dataView, citeIndex: buildCitationIndex(doc) };
   for (const b of slide.blocks || []) renderBlock(stage, b, ctx);
   try { renderAnnotations(stage, doc, dataView); } catch (_) { /* 标注失败不阻塞 PNG */ }
+  try { renderInkLayer(stage, doc, slide); } catch (_) { /* 笔迹失败不阻塞 PNG */ }
   wrap.appendChild(stage);
 
   const xhtml = new XMLSerializer().serializeToString(wrap);
